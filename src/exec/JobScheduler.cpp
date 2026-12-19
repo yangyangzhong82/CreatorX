@@ -1,3 +1,4 @@
+#include "I18n/Errors.h"
 #include "exec/JobScheduler.h"
 
 #include "mod/Global.h"
@@ -20,7 +21,7 @@ namespace {
 
 struct Running {
     mce::UUID                             owner;
-    mce::UUID                             requester;
+    std::optional<mce::UUID>              requester;
     std::unique_ptr<Job>                  job;
     std::chrono::steady_clock::time_point started;
 };
@@ -29,9 +30,10 @@ std::vector<Running>   jobs;
 ll::event::ListenerPtr tickListener;
 int                    progressTicks = 0;
 
-Player* playerOf(mce::UUID const& uuid) {
+Player* playerOf(std::optional<mce::UUID> const& uuid) {
+    if (!uuid) return nullptr;
     auto level = ll::service::getLevel();
-    return level ? level->getPlayer(uuid) : nullptr;
+    return level ? level->getPlayer(*uuid) : nullptr;
 }
 
 std::string formatCount(std::uint64_t value) {
@@ -55,8 +57,8 @@ void showProgress(Running const& running) {
 std::string jobException() {
     try {
         throw;
-    } catch (std::exception const& error) {
-        return tr("advanced.failed", error.what());
+    } catch (std::exception const&) {
+        return currentErrorMessage();
     } catch (...) {
         return std::string(tr("job.unknown_error"));
     }
@@ -132,10 +134,13 @@ bool canSubmit(mce::UUID const& uuid, std::string& error) {
 }
 
 bool submitJob(Player& player, std::unique_ptr<Job> job, std::string& error, std::optional<mce::UUID> owner) {
-    auto uuid = owner.value_or(player.getUuid());
-    if (!canSubmit(uuid, error)) return false;
-    if(uuid!=player.getUuid() && !canSubmit(player.getUuid(),error)) return false;
-    jobs.push_back({uuid, player.getUuid(),std::move(job), std::chrono::steady_clock::now()});
+    return submitJob(owner.value_or(player.getUuid()), player.getUuid(), std::move(job), error);
+}
+
+bool submitJob(mce::UUID owner, std::optional<mce::UUID> requester, std::unique_ptr<Job> job, std::string& error) {
+    if (!canSubmit(owner, error)) return false;
+    if (requester && *requester != owner && !canSubmit(*requester, error)) return false;
+    jobs.push_back({owner, requester, std::move(job), std::chrono::steady_clock::now()});
     return true;
 }
 
@@ -165,7 +170,7 @@ bool cancelJob(mce::UUID const& uuid) {
 }
 
 bool cancelRequestedJob(mce::UUID const& uuid) {
-    return cancelJob(std::ranges::find(jobs, uuid, &Running::requester));
+    return cancelJob(std::ranges::find(jobs, std::optional{uuid}, &Running::requester));
 }
 
 void enableScheduler() {

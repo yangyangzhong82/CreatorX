@@ -1,3 +1,4 @@
+#include "I18n/Errors.h"
 #include "storage/Nbt.h"
 #include "mod/Entry.h"
 #include <Windows.h>
@@ -110,10 +111,10 @@ void stopStorage() {writer.reset();}
 std::filesystem::path dataDir() { return Entry::getInstance().getSelf().getDataDir(); }
 CompoundTag readNbt(std::filesystem::path const& path) {
     std::ifstream file(path, std::ios::binary);
-    if (!file) throw std::runtime_error("cannot open " + path.string());
+    if (!file) throw LocalizedError("storage.open", path.string());
     std::string bytes((std::istreambuf_iterator<char>(file)), {});
     auto tag = CompoundTag::fromBinaryNbt(bytes);
-    if (!tag) throw std::runtime_error(tag.error().message());
+    if (!tag) throw LocalizedError("storage.invalid_nbt");
     return std::move(*tag);
 }
 void writeNbt(std::filesystem::path const& path, CompoundTag const& tag) {
@@ -135,7 +136,7 @@ void writeBytes(std::filesystem::path const& path, std::string_view bytes, bool 
         if (!replaceExisting && (error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS)) {
             throw std::system_error(std::make_error_code(std::errc::file_exists));
         }
-        throw std::runtime_error("cannot replace " + path.string());
+        throw LocalizedError("storage.replace", path.string());
     }
 }
 } // namespace

@@ -1,3 +1,4 @@
+#include "I18n/Errors.h"
 #include "ui/AdvancedMenu.h"
 #include "ui/Menu.h"
 #include "command/AdvancedCommands.h"
@@ -124,8 +125,8 @@ void openSchematicBrowser(Player& player, std::string filter, size_t page) {
     std::vector<std::string> files;
     try {
         files = schematic::listFiles(filter);
-    } catch (std::filesystem::filesystem_error const& error) {
-        Feedback(player).error(tr("advanced.failed", error.what()));
+    } catch (std::filesystem::filesystem_error const&) {
+        Feedback(player).error(currentErrorMessage());
         return openSchematicMenu(player);
     }
 

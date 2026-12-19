@@ -1,3 +1,4 @@
+#include "I18n/Errors.h"
 #include "edit/Jobs.h"
 #include "edit/Biome.h"
 
@@ -873,7 +874,8 @@ public:
 
     void finish(Player* player, exec::JobEnd end) override {
         if (end != exec::JobEnd::completed) {
-            tell(player, end == exec::JobEnd::failed ? mError : std::string(tr("clipboard.copy_cancelled")));
+            auto cancelled = mDestination ? "schematic.cancelled" : "clipboard.copy_cancelled";
+            tell(player, end == exec::JobEnd::failed ? mError : std::string(tr(cancelled)));
             return;
         }
         mCompleted = true;
@@ -1009,7 +1011,7 @@ private:
 
 class HistoryJob final : public exec::Job {
 public:
-    HistoryJob(mce::UUID owner, bool undo, std::vector<ChangeSet> sets, mce::UUID requester)
+    HistoryJob(mce::UUID owner, bool undo, std::vector<ChangeSet> sets, std::optional<mce::UUID> requester)
     : mOwner(owner),
       mUndo(undo),
       mSets(std::move(sets)), mRequester(requester) {
@@ -1039,8 +1041,8 @@ public:
                     changes.ensureLoaded();
                     mReleaseAfterSet = true;
                 }
-            } catch (std::exception const& error) {
-                mError = tr("storage.failed", error.what());
+            } catch (std::exception const&) {
+                mError = tr("storage.failed", currentErrorMessage());
                 return exec::JobState::failed;
             }
             auto* region = exec::regionOf(level, changes.dimension());
@@ -1051,7 +1053,7 @@ public:
             // 撤销从后往前写回旧值，重做从前往后写回新值。
             auto index = mUndo ? changes.size() - 1 - mApplied : mApplied;
             auto p     = changes.position(index);
-            auto state = mChunks.prepare(level, *region, mRequester, p);
+            auto state = mChunks.prepare(level, *region, mRequester.value_or(mOwner), p);
             if (state == ChunkAccess::State::loading) return exec::JobState::running;
             if (state == ChunkAccess::State::failed) {
                 mError = chunkError(p);
@@ -1060,12 +1062,12 @@ public:
             try {
                 if (!mWarned && changes.conflicts(*region, index, mUndo)) {
                     mWarned = true;
-                    tell(level.getPlayer(mRequester), tr("history.conflict", p.x, p.y, p.z));
+                    report(mRequester ? level.getPlayer(*mRequester) : nullptr, tr("history.conflict", p.x, p.y, p.z));
                 }
                 changes.apply(*region, index, mUndo);
                 if (changes.isBiome(index)) updates.add(changes.dimension(), p);
             }
-            catch(std::exception const& error) {mError=tr("advanced.failed",error.what());return exec::JobState::failed;}
+            catch (std::exception const&) {mError=currentErrorMessage();return exec::JobState::failed;}
             ++mApplied;
             ++mDone;
             ++used;
@@ -1082,19 +1084,24 @@ public:
         } else saveSession(mOwner);
         switch (end) {
         case exec::JobEnd::completed:
-            tell(player, tr(mUndo ? "history.undone" : "history.redone", mSets.size(), mDone));
+            report(player, tr(mUndo ? "history.undone" : "history.redone", mSets.size(), mDone));
             break;
         case exec::JobEnd::cancelled:
-            tell(player, tr("history.cancelled", mDone));
+            report(player, tr("history.cancelled", mDone));
             break;
         case exec::JobEnd::failed:
-            tell(player, mError);
-            tell(player, tr("history.cancelled", mDone));
+            report(player, mError);
+            report(player, tr("history.cancelled", mDone));
             break;
         }
     }
 
 private:
+    void report(Player* player, std::string const& message) const {
+        if (mRequester) tell(player, message);
+        else logger.info(tr("history.console_result", mOwner.asString(), message));
+    }
+
     // 已写回的部分进入另一侧的栈，其余按原顺序退回原来的栈。
     void returnToHistory(History& history) {
         auto toTarget = [&](ChangeSet changes) {
@@ -1125,7 +1132,7 @@ private:
     mce::UUID              mOwner;
     bool                   mUndo;
     std::vector<ChangeSet> mSets;
-    mce::UUID mRequester;
+    std::optional<mce::UUID> mRequester;
     ChunkAccess            mChunks;
     std::size_t            mSet = 0, mApplied = 0;
     bool                   mReleaseAfterSet = false;
@@ -1170,7 +1177,7 @@ std::unique_ptr<exec::Job> makeTerrainBrush(
     return std::make_unique<TerrainBrushJob>(owner, dimension, center, box, radius, iterations, std::move(mask));
 }
 
-std::unique_ptr<exec::Job> makeHistory(mce::UUID owner, bool undo, std::vector<ChangeSet> sets, mce::UUID requester) {
+std::unique_ptr<exec::Job> makeHistory(mce::UUID owner, bool undo, std::vector<ChangeSet> sets, std::optional<mce::UUID> requester) {
     return std::make_unique<HistoryJob>(owner, undo, std::move(sets),requester);
 }
 

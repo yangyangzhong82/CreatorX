@@ -1,4 +1,5 @@
 #include "input/BrushTools.h"
+#include "command/CommandSupport.h"
 
 #include "command/EditCommands.h"
 #include "command/SelectionCommands.h"
@@ -122,19 +123,21 @@ void bind(Player& player, Feedback const& output, BrushBinding binding, std::str
 }
 
 void bindBrush(Player& player, Feedback const& output, BrushAction action, std::string_view raw) {
-    auto         tokens = edit::splitTokens(raw);
+    bool shape = action == BrushAction::sphere || action == BrushAction::cyl;
+    auto args = parseFlags(raw, shape ? "h" : action == BrushAction::clipboard ? "ao" : "", "help.brush", output);
+    if (!args) return;
+    auto const& tokens = args->positional;
     BrushBinding binding{};
-    size_t       i = 0;
+    size_t i = 0;
+    binding.hollow = args->has('h');
     if (action == BrushAction::clipboard) {
-        binding.tool = BrushTool::clipboard;
-        for (auto token : tokens) {
-            if (token == "-a") binding.skipAir = true;
-            else if (token == "-o") binding.original = true;
-            else {
-                output.error(tr("help.brush"));
-                return;
-            }
+        if (!tokens.empty()) {
+            output.error(tr("help.brush"));
+            return;
         }
+        binding.tool = BrushTool::clipboard;
+        binding.skipAir = args->has('a');
+        binding.original = args->has('o');
         bind(player, output, std::move(binding), "clipboard");
         return;
     }
@@ -160,7 +163,6 @@ void bindBrush(Player& player, Feedback const& output, BrushAction action, std::
     case BrushAction::clipboard:
         return;
     }
-    bool shape = action == BrushAction::sphere || action == BrushAction::cyl;
     if (shape) {
         if (tokens.empty()) {
             output.error(tr("help.brush"));
@@ -170,21 +172,16 @@ void bindBrush(Player& player, Feedback const& output, BrushAction action, std::
         do {
             ++i;
         } while (i < tokens.size() && (tokens[i - 1].ends_with(',') || tokens[i].starts_with(',')));
-        auto end = i == tokens.size() ? raw.size() : size_t(tokens[i].data() - raw.data());
-        if (!readPattern(player, output, binding, raw.substr(0, end))) return;
+        if (!readPattern(player, output, binding, args->join(0, i))) return;
     }
-    if (i < tokens.size() && !(shape && tokens[i] == "-h")) {
+    if (i < tokens.size()) {
         if (!readNumber(tokens[i++], binding.radius, maxRadius, output)) return;
     }
-    if (action == BrushAction::cyl && i < tokens.size() && tokens[i] != "-h") {
+    if (action == BrushAction::cyl && i < tokens.size()) {
         if (!readNumber(tokens[i++], binding.height, maxHeight, output)) return;
     }
     if (action == BrushAction::smooth && i < tokens.size()) {
         if (!readNumber(tokens[i++], binding.iterations, maxIterations, output)) return;
-    }
-    if (shape && i < tokens.size() && tokens[i] == "-h") {
-        binding.hollow = true;
-        ++i;
     }
     if (i != tokens.size()) {
         output.error(tr("help.brush"));
@@ -271,6 +268,22 @@ void updateBinding(Player& player, Feedback const& output, BindingOption option,
 }
 
 void registerBrushAction(ll::command::CommandHandle& root, bool subcommand) {
+    subOverload<TextParams>(root, "brush", subcommand).text("size").required("arguments").execute(
+        [](CommandOrigin const& origin, CommandOutput& output, TextParams const& params) {
+            if (auto* player = getCommandPlayer(origin, output)) {
+                updateBinding(*player, output, BindingOption::size, rawText(params.arguments));
+            }
+        }
+    );
+    for (auto shape : {BrushAction::sphere, BrushAction::cyl}) {
+        auto name = shape == BrushAction::sphere ? "sphere" : "cyl";
+        subOverload<BlockWithOptions>(root, "brush", subcommand).text(name).required("block").optional("options")
+            .execute([shape](CommandOrigin const& origin, CommandOutput& output, BlockWithOptions const& args) {
+                if (auto* player = getCommandPlayer(origin, output)) {
+                    bindBrush(*player, output, shape, args.arguments());
+                }
+            });
+    }
     auto brush = root.overload<BrushParams>();
     if (subcommand) (void)brush.text("brush");
     brush
@@ -284,6 +297,10 @@ void registerBrushAction(ll::command::CommandHandle& root, bool subcommand) {
 }
 
 void registerToolAction(ll::command::CommandHandle& root, bool subcommand) {
+    subOverload<BlockParams>(root, "tool", subcommand).text("repl").required("block")
+        .execute([](CommandOrigin const& origin, CommandOutput& output, BlockParams const& args) {
+            if (auto* player = getCommandPlayer(origin, output)) bindTool(*player, output, ToolAction::repl, args.block);
+        });
     auto tool = root.overload<ToolParams>();
     if (subcommand) (void)tool.text("tool");
     tool
@@ -304,40 +321,35 @@ void registerNoneAction(ll::command::CommandHandle& root, bool subcommand) {
     });
 }
 
-void registerBindingOptions(ll::command::CommandHandle& root, bool subcommand) {
-    for (auto [name, option] : std::array{
-             std::pair{"size",  BindingOption::size },
-             std::pair{"mat",   BindingOption::mat  },
-             std::pair{"mask",  BindingOption::mask },
-             std::pair{"range", BindingOption::range}
-    }) {
-        auto overload = root.overload<TextParams>();
-        if (subcommand) (void)overload.text(name);
-        if (option == BindingOption::mask) (void)overload.optional("arguments");
-        else (void)overload.required("arguments");
-        overload.execute([option](CommandOrigin const& origin, CommandOutput& output, TextParams const& params) {
-            if (auto* player = getCommandPlayer(origin, output)) {
-                updateBinding(*player, output, option, rawText(params.arguments));
-            }
-        });
+void registerBindingOption(ll::command::CommandHandle& root, std::string_view name, BindingOption option, bool subcommand) {
+    if (option == BindingOption::mask) {
+        subOverload<MaskParams>(root, name, subcommand).required("mask")
+            .execute([option](CommandOrigin const& origin, CommandOutput& output, MaskParams const& args) {
+                if (auto* player = getCommandPlayer(origin, output)) updateBinding(*player, output, option, args.mask);
+            });
+    } else if (option == BindingOption::mat) {
+        subOverload<BlockParams>(root, name, subcommand).required("block")
+            .execute([option](CommandOrigin const& origin, CommandOutput& output, BlockParams const& args) {
+                if (auto* player = getCommandPlayer(origin, output)) updateBinding(*player, output, option, args.block);
+            });
     }
-}
-
-void registerBrushCommands(ll::command::CommandHandle& root, bool subcommand) {
-    registerBrushAction(root, subcommand);
-    registerToolAction(root, subcommand);
-    registerNoneAction(root, subcommand);
-    registerBindingOptions(root, subcommand);
+    auto overload = subOverload<TextParams>(root, name, subcommand);
+    if (option == BindingOption::mask) (void)overload.optional("arguments");
+    else (void)overload.required("arguments");
+    overload.execute([option](CommandOrigin const& origin, CommandOutput& output, TextParams const& params) {
+        if (auto* player = getCommandPlayer(origin, output)) updateBinding(*player, output, option, rawText(params.arguments));
+    });
 }
 
 void registerCommands(CommandRegistry& registry) {
     auto& registrar = ll::command::CommandRegistrar::getServerInstance();
     auto& cx = registrar.getOrCreateCommand("cx", std::string(tr("command.cx")), CommandPermissionLevel::GameDirectors);
-    registerBrushCommands(cx, true);
-    if (!config.command.shortCommands) return;
+    registerBrushAction(cx, true);
+    registerToolAction(cx, true);
+    registerNoneAction(cx, true);
 
     auto registerShort = [&](std::string_view name, auto&& callback) {
-        if (registry.findCommand(std::string(name))) return;
+        if (!shortCommandAvailable(registry, name)) return;
         auto& command = registrar.getOrCreateCommand(std::string(name), std::string(tr("command.cx")), CommandPermissionLevel::GameDirectors);
         callback(command);
     };
@@ -347,14 +359,8 @@ void registerCommands(CommandRegistry& registry) {
              std::pair{"mat", BindingOption::mat}, std::pair{"mask", BindingOption::mask},
              std::pair{"range", BindingOption::range}
          }) {
-        registerShort(name, [option](auto& command) {
-            auto overload = command.template overload<TextParams>();
-            if (option == BindingOption::mask) (void)overload.optional("arguments");
-            else (void)overload.required("arguments");
-            overload.execute([option](CommandOrigin const& origin, CommandOutput& output, TextParams const& params) {
-                if (auto* player = getCommandPlayer(origin, output)) updateBinding(*player, output, option, rawText(params.arguments));
-            });
-        });
+        registerBindingOption(cx, name, option, true);
+        registerShort(name, [name, option](auto& command) { registerBindingOption(command, name, option, false); });
     }
     registerShort("none", [](auto& command) { registerNoneAction(command, false); });
 }

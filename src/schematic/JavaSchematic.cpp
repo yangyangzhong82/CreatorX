@@ -1,3 +1,4 @@
+#include "I18n/Errors.h"
 #include "schematic/JavaSchematic.h"
 #include "schematic/JavaNbt.h"
 #include "storage/Nbt.h"
@@ -15,7 +16,7 @@ constexpr std::string_view air = "minecraft:air";
 constexpr std::string_view transparent = "minecraft:structure_void";
 
 int coordinate(std::int64_t value) {
-    if (!std::in_range<int>(value)) throw std::runtime_error("structure coordinates exceed integer range");
+    if (!std::in_range<int>(value)) throw LocalizedError("schematic.coord_range");
     return int(value);
 }
 
@@ -29,9 +30,9 @@ Vec3i dimensions(core::Box const& box) {
 }
 
 std::uint64_t volume(Vec3i size, std::uint64_t limit) {
-    if (size.x <= 0 || size.y <= 0 || size.z <= 0) throw std::runtime_error("invalid Java structure dimensions");
+    if (size.x <= 0 || size.y <= 0 || size.z <= 0) throw LocalizedError("schematic.java_dimensions");
     core::CuboidSize extent{std::uint64_t(size.x), std::uint64_t(size.y), std::uint64_t(size.z)};
-    if (!extent.fits(limit)) throw std::runtime_error("Java structure size exceeds selection limit");
+    if (!extent.fits(limit)) throw LocalizedError("schematic.java_size_limit");
     return extent.volume();
 }
 
@@ -40,7 +41,7 @@ CompoundTag vector(Vec3i v) { return {{"x", v.x}, {"y", v.y}, {"z", v.z}}; }
 
 Vec3i intArray(Nbt const& value) {
     auto const& list = value.get<IntArrayTag>();
-    if (list.size() != 3) throw std::runtime_error("invalid Java structure offset");
+    if (list.size() != 3) throw LocalizedError("schematic.java_offset");
     return {list[0], list[1], list[2]};
 }
 
@@ -85,7 +86,7 @@ CompoundTag stateTag(std::string_view name) {
 JavaStructure readSponge(CompoundTag const& file, std::uint64_t limit) {
     auto const& root = file.contains("Schematic") ? file["Schematic"].get<CompoundTag>() : file;
     auto version = int(root["Version"]);
-    if (version < 1 || version > 3) throw std::runtime_error("unsupported Sponge schematic version");
+    if (version < 1 || version > 3) throw LocalizedError("schematic.sponge_version");
     auto extent = [&](std::string_view name) { return int(std::uint16_t(int(root[name]))); };
     JavaStructure result;
     result.size = {extent("Width"), extent("Height"), extent("Length")};
@@ -110,12 +111,12 @@ JavaStructure readSponge(CompoundTag const& file, std::uint64_t limit) {
     auto const& data = version == 3 ? root["Blocks"].get<CompoundTag>() : root;
     auto const& palette = data["Palette"].get<CompoundTag>();
     auto const& bytes = data[version == 3 ? "Data" : "BlockData"].get<ByteArrayTag>();
-    if (palette.empty() || result.total > bytes.size()) throw std::runtime_error("invalid Sponge block data");
+    if (palette.empty() || result.total > bytes.size()) throw LocalizedError("schematic.sponge_data");
     JavaRegion region{{}, result.size, std::vector<JavaBlock>(palette.size()), {}};
     std::vector<bool> assigned(palette.size());
     for (auto const& [state, value] : palette.mTags) {
         auto index = size_t(int(value));
-        if (index >= palette.size() || assigned[index]) throw std::runtime_error("invalid Sponge palette index");
+        if (index >= palette.size() || assigned[index]) throw LocalizedError("schematic.sponge_index");
         assigned[index] = true;
         region.palette[index] = importJavaBlock(state);
     }
@@ -125,16 +126,16 @@ JavaStructure readSponge(CompoundTag const& file, std::uint64_t limit) {
     for (size_t i = 0; i < result.total; ++i) {
         std::uint32_t value = 0;
         for (unsigned shift = 0;; shift += 7) {
-            if (cursor >= bytes.size()) throw std::runtime_error("truncated Sponge block data");
+            if (cursor >= bytes.size()) throw LocalizedError("schematic.sponge_truncated");
             auto byte = bytes[cursor++];
-            if (shift == 28 && byte > 0x07) throw std::runtime_error("invalid Sponge palette VarInt");
+            if (shift == 28 && byte > 0x07) throw LocalizedError("schematic.sponge_varint");
             value |= std::uint32_t(byte & 0x7f) << shift;
             if ((byte & 0x80) == 0) break;
         }
-        if (value >= region.palette.size()) throw std::runtime_error("unknown Sponge palette index");
+        if (value >= region.palette.size()) throw LocalizedError("schematic.sponge_unknown");
         region.blocks.push_back(value);
     }
-    if (cursor != bytes.size()) throw std::runtime_error("unexpected Sponge block data");
+    if (cursor != bytes.size()) throw LocalizedError("schematic.sponge_extra");
     result.warnings.blockEntities = listSize(data, "BlockEntities") + listSize(data, "TileEntities");
     result.warnings.actors = listSize(root, "Entities");
     result.regions.push_back(std::move(region));
@@ -145,16 +146,16 @@ unsigned bitsPerBlock(size_t paletteSize) { return std::max(2u, unsigned(std::bi
 
 JavaStructure readLitematic(CompoundTag const& root, std::uint64_t limit) {
     auto version = int(root["Version"]);
-    if (version < 1 || version > 7) throw std::runtime_error("unsupported Litematica version");
+    if (version < 1 || version > 7) throw LocalizedError("schematic.litematica_version");
     auto const& regions = root["Regions"].get<CompoundTag>();
-    if (regions.empty()) throw std::runtime_error("Litematica file has no regions");
+    if (regions.empty()) throw LocalizedError("schematic.litematica_regions");
     JavaStructure result;
     std::optional<core::Box> bounds;
     for (auto const& [name, value] : regions.mTags) {
         auto const& tag = value.get<CompoundTag>();
         auto pos = vector(tag["Position"].get<CompoundTag>());
         auto size = vector(tag["Size"].get<CompoundTag>());
-        if (!size.x || !size.y || !size.z) throw std::runtime_error("empty Litematica region");
+        if (!size.x || !size.y || !size.z) throw LocalizedError("schematic.litematica_empty");
         auto endpoint = [](int n) { return n > 0 ? n - 1 : n + 1; };
         auto box = core::Box::of(pos, sum(pos, {endpoint(size.x), endpoint(size.y), endpoint(size.z)}));
         JavaRegion region{box.min, dimensions(box), {}, {}};
@@ -167,11 +168,11 @@ JavaStructure readLitematic(CompoundTag const& root, std::uint64_t limit) {
         }
         volume(dimensions(*bounds), limit);
         auto const& palette = tag["BlockStatePalette"].get<ListTag>();
-        if (palette.empty()) throw std::runtime_error("empty Litematica palette");
+        if (palette.empty()) throw LocalizedError("schematic.litematica_palette");
         auto bits = bitsPerBlock(palette.size());
         auto const& bytes = tag["BlockStates"].get<ByteArrayTag>();
         auto words = (count * bits + 63) / 64;
-        if (bytes.size() != words * 8) throw std::runtime_error("invalid Litematica block data length");
+        if (bytes.size() != words * 8) throw LocalizedError("schematic.litematica_length");
         region.palette.reserve(palette.size());
         for (auto const& entry : palette) region.palette.push_back(importJavaBlock(stateName(entry.get<CompoundTag>())));
         auto word = [&](size_t index) {
@@ -187,7 +188,7 @@ JavaStructure readLitematic(CompoundTag const& root, std::uint64_t limit) {
             auto index = low >> shift;
             if (shift + bits > 64) index |= high << (64 - shift);
             index &= mask;
-            if (index >= region.palette.size()) throw std::runtime_error("unknown Litematica palette index");
+            if (index >= region.palette.size()) throw LocalizedError("schematic.litematica_index");
             region.blocks.push_back(std::uint32_t(index));
             if (shift + bits >= 64) {
                 low = high;
@@ -244,7 +245,7 @@ ExportBlocks mapBlocks(edit::Clipboard const& clipboard, JavaWarnings& warnings)
 
 CompoundTag writeSponge(edit::Clipboard const& clipboard, ExportBlocks const& data) {
     auto size = clipboard.size;
-    if (std::max({size.x, size.y, size.z}) > 65535) throw std::runtime_error("Sponge dimensions exceed 65535 blocks");
+    if (std::max({size.x, size.y, size.z}) > 65535) throw LocalizedError("schematic.sponge_dimensions");
     ByteArrayTag bytes;
     bytes.reserve(data.blocks.size());
     for (auto value : data.blocks) {

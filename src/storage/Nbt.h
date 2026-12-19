@@ -1,5 +1,6 @@
 #pragma once
 
+#include "I18n/Errors.h"
 #include "core/math/Vec3i.h"
 #include "mc/deps/nbt/CompoundTag.h"
 #include <filesystem>
@@ -13,7 +14,7 @@ using Nbt = CompoundTagVariant;
 inline Nbt vector(core::Vec3i p) { return Nbt::array({p.x, p.y, p.z}); }
 inline core::Vec3i vector(Nbt const& value) {
     auto const& list = value.get<ListTag>();
-    if (list.size() != 3) throw std::runtime_error("invalid vector");
+    if (list.size() != 3) throw LocalizedError("storage.vector");
     return {int(list[0]), int(list[1]), int(list[2])};
 }
 std::filesystem::path dataDir();

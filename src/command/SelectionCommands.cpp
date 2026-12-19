@@ -1,4 +1,6 @@
 #include "command/SelectionCommands.h"
+#include "command/CommandSupport.h"
+#include <charconv>
 
 #include "core/region/CuboidSelection.h"
 #include "input/BrushTools.h"
@@ -64,8 +66,7 @@ struct ShiftParams {
 };
 
 struct AmountParams {
-    int amount;
-    ll::command::Optional<CommandRawText> flags;
+    CommandRawText arguments;
 };
 
 namespace {
@@ -221,11 +222,17 @@ void registerSelectionCommand(ll::command::CommandHandle& handle, std::string_vi
         if (subcommand) (void)overload.text(name);
         overload.required("type").execute([](CommandOrigin const& origin, CommandOutput& output, SelectionTypeParams const& args) {
             if (auto* player = getCommandPlayer(origin, output)) {
+                auto& session = getSession(*player);
+                if (session.cuboid.type == args.type) {
+                    output.success(tr("selection.mode_unchanged", magic_enum::enum_name(args.type)));
+                    return;
+                }
+                bool hadSelection = session.cuboid.first || session.cuboid.second || !session.cuboid.points.empty();
                 clearSelectionOutline(*player);
-                auto& session=getSession(*player);
-                session.cuboid={};
-                session.cuboid.type=args.type;
-                session.dimension=player->getDimensionId();
+                session.cuboid = {};
+                session.cuboid.type = args.type;
+                session.dimension = player->getDimensionId();
+                if (hadSelection) output.success(tr("selection.mode_cleared"));
                 output.success(tr("selection.mode", magic_enum::enum_name(args.type)));
             }
         });
@@ -281,23 +288,35 @@ void registerSelectionCommand(ll::command::CommandHandle& handle, std::string_vi
     if (name == "outset" || name == "inset") {
         auto overload = handle.overload<AmountParams>();
         if (subcommand) (void)overload.text(name);
-        overload.required("amount").optional("flags").execute([name](CommandOrigin const& origin, CommandOutput& output, AmountParams const& args) {
+        overload.required("arguments").execute([name](CommandOrigin const& origin, CommandOutput& output, AmountParams const& args) {
             if (auto* player = getCommandPlayer(origin, output)) {
-                auto flag=args.flags ? std::string_view(args.flags->mText) : std::string_view{};
-                if(!flag.empty() && flag!="-h" && flag!="-v") {output.error(tr("selection.outset_usage"));return;}
+                auto parsed = parseFlags(args.arguments.mText, "hv", "selection.outset_usage", output);
+                if (!parsed) return;
+                if (parsed->positional.size() != 1 || (parsed->has('h') && parsed->has('v'))) {
+                    output.error(tr("selection.outset_usage"));
+                    return;
+                }
+                int amount;
+                auto value = parsed->positional.front();
+                auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), amount);
+                if (ec != std::errc{} || end != value.data() + value.size()) {
+                    output.error(tr("selection.outset_usage"));
+                    return;
+                }
+                bool horizontal = !parsed->has('v'), vertical = !parsed->has('h');
                 if (name == "inset") {
-                    if(flag.empty()) insetSelection(*player, output, args.amount);
+                    if(horizontal && vertical) insetSelection(*player, output, amount);
                     else {
                         auto selection=completeSelection(*player,output);
                         if(!selection) return;
                         auto candidate=*selection;
-                        bool ok=args.amount>=0;
-                        if(flag!="-v") ok=ok && candidate.resize(core::Direction::east,args.amount,args.amount,true) && candidate.resize(core::Direction::south,args.amount,args.amount,true);
-                        if(flag!="-h") ok=ok && candidate.resize(core::Direction::up,args.amount,args.amount,true);
+                        bool ok=amount>=0;
+                        if(horizontal) ok=ok && candidate.resize(core::Direction::east,amount,amount,true) && candidate.resize(core::Direction::south,amount,amount,true);
+                        if(vertical) ok=ok && candidate.resize(core::Direction::up,amount,amount,true);
                         if(!ok) output.error(tr("selection.contract_empty"));
                         else commitResize(*player,output,*selection,candidate);
                     }
-                } else outsetSelection(*player, output, args.amount, flag!="-v", flag!="-h");
+                } else outsetSelection(*player, output, amount, horizontal, vertical);
             }
         });
         return;
@@ -327,7 +346,7 @@ void registerCommands(CommandRegistry& registry) {
     auto& cx = registrar.getOrCreateCommand("cx", std::string(tr("command.cx")), CommandPermissionLevel::GameDirectors);
     for (auto name : commandNames) {
         registerSelectionCommand(cx, name, true);
-        if (config.command.shortCommands && !registry.findCommand(std::string(name))) {
+        if (shortCommandAvailable(registry, name)) {
             auto& handle =
                 registrar.getOrCreateCommand(std::string(name), description, CommandPermissionLevel::GameDirectors);
             registerSelectionCommand(handle, name, false);
@@ -473,13 +492,7 @@ bool expandVertically(Player& player, Feedback const& output) {
     return commitResize(player, output, *selection, candidate);
 }
 
-bool shiftSelection(Player& player, Feedback const& output, int amount, core::Direction direction) {
-    auto* selection = completeSelection(player, output);
-    if (!selection) return false;
-    if (amount < 0 || direction == core::Direction::me) {
-        output.error(tr("selection.shift_invalid"));
-        return false;
-    }
+core::Vec3i directionOffset(core::Direction direction, int amount) {
     core::Vec3i delta{};
     switch (direction) {
     case core::Direction::north: delta.z = -amount; break;
@@ -488,8 +501,19 @@ bool shiftSelection(Player& player, Feedback const& output, int amount, core::Di
     case core::Direction::west: delta.x = -amount; break;
     case core::Direction::up: delta.y = amount; break;
     case core::Direction::down: delta.y = -amount; break;
-    case core::Direction::me: return false;
+    case core::Direction::me: break;
     }
+    return delta;
+}
+
+bool shiftSelection(Player& player, Feedback const& output, int amount, core::Direction direction) {
+    auto* selection = completeSelection(player, output);
+    if (!selection) return false;
+    if (amount < 0 || direction == core::Direction::me) {
+        output.error(tr("selection.shift_invalid"));
+        return false;
+    }
+    auto delta = directionOffset(direction, amount);
     auto candidate = *selection;
     auto bounds=*candidate.box();
     for(auto point:{bounds.min,bounds.max}) {

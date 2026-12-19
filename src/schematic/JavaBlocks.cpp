@@ -1,3 +1,4 @@
+#include "I18n/Errors.h"
 #include "schematic/JavaBlocks.h"
 #include "schematic/JavaNbt.h"
 #include "mod/Entry.h"
@@ -64,7 +65,7 @@ std::string canonicalJavaState(std::string_view state) {
     if (!name.contains(':')) canonical = "minecraft:";
     canonical += name;
     if (bracket == std::string_view::npos) return canonical;
-    if (!state.ends_with(']')) throw std::runtime_error("invalid Java block state");
+    if (!state.ends_with(']')) throw LocalizedError("schematic.java_state");
     auto properties = state.substr(bracket + 1, state.size() - bracket - 2);
     std::vector<std::string_view> sorted;
     while (!properties.empty()) {

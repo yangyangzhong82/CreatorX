@@ -458,20 +458,18 @@ void openBuildOperation(
             if (cylinder) args += " " + inputText(*result, "height");
             if (sphere && number(*result, "raised")) args += " -r";
             if (number(*result, "center")) args += " -c";
-            auto mask = inputText(*result, "mask");
-            if (!trim(mask).empty()) args += " -m " + mask;
         }
         if (transfer) {
             args = amount + " " + directions[std::min(index(*result, "direction"), directions.size() - 1)];
             if (number(*result, "air")) args += " -a";
             if (number(*result, "select")) args += " -s";
             if (number(*result, "entities")) args += " -e";
-            auto mask = inputText(*result, "mask");
-            if (!trim(mask).empty()) args += " -m " + mask;
         }
         if (distribution && number(*result, "clipboard")) args = "-c";
         std::string message;
-        executeAdvanced(target, Feedback(target, &message), operation, args);
+        auto mask = inputText(*result, "mask");
+        auto value = trim(mask);
+        executeAdvanced(target, Feedback(target, &message), operation, args, value.empty() ? std::nullopt : std::optional{value});
         if (!message.empty()) {
             auto retry = *result;
             retry["pattern"] = std::move(pattern);

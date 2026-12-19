@@ -50,7 +50,7 @@ std::unique_ptr<exec::Job> makeTerrainBrush(
 );
 
 // 撤销或重做 sets（按弹出顺序处理）；中途取消时未写回的部分退回原来的栈。
-std::unique_ptr<exec::Job> makeHistory(mce::UUID owner, bool undo, std::vector<ChangeSet> sets, mce::UUID requester);
+std::unique_ptr<exec::Job> makeHistory(mce::UUID owner, bool undo, std::vector<ChangeSet> sets, std::optional<mce::UUID> requester);
 
 using EditFilter = std::function<bool(BlockSource&, core::Vec3i)>;
 std::unique_ptr<exec::Job> makeComputedEdit(mce::UUID owner, int dimension, core::Box box, Pattern pattern, EditFilter filter, std::string label, bool neighbors = false);

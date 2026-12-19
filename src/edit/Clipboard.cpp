@@ -1,3 +1,4 @@
+#include "I18n/Errors.h"
 #include "edit/Clipboard.h"
 
 #include <algorithm>
@@ -41,7 +42,7 @@ Block const* transformBlock(Block const* block, int turns, int flipAxis, int axi
     auto& states = tag["states"].get<CompoundTag>();
     if (axis != 1 && (turns & 1) && (states.contains("top_slot_bit") || states.contains("upside_down_bit")
         || states.contains("upper_block_bit") || states.contains("head_piece_bit"))) {
-        throw std::runtime_error("this block has no sideways variant: "+block->getTypeName());
+        throw LocalizedError("clipboard.no_sideways", block->getTypeName());
     }
     auto direction = [&](int value, int type) {
         static constexpr core::Vec3i facing[]{{0,-1,0},{0,1,0},{0,0,-1},{0,0,1},{-1,0,0},{1,0,0}};
@@ -56,7 +57,7 @@ Block const* transformBlock(Block const* block, int turns, int flipAxis, int axi
         if (flipAxis == 1) v.y = -v.y;
         if (flipAxis == 2) v.z = -v.z;
         for (int i = 0; i < count; ++i) if (values[i] == v) return i;
-        throw std::runtime_error("block orientation cannot represent this rotation: "+block->getTypeName());
+        throw LocalizedError("clipboard.orientation", block->getTypeName());
     };
     for (auto& [key, value] : states.mTags) {
         if (value.is_string()) {
@@ -69,7 +70,7 @@ Block const* transformBlock(Block const* block, int turns, int flipAxis, int axi
                 auto name=original=="top" ? std::string_view("up") : std::string_view(original);
                 for(int i=0;i<6;++i) if(name==faces[i]) {
                     auto index=direction(i,6);
-                    if(key=="torch_facing_direction" && index==0) throw std::runtime_error("torch has no downward facing variant");
+                    if(key=="torch_facing_direction" && index==0) throw LocalizedError("clipboard.torch_down");
                     changed=key=="torch_facing_direction" && index==1 ? "top" : faces[index];
                 }
             } else for (int i = 0; i < 4; ++i) if (original == cardinals[i]) changed = cardinals[direction(i,4)];
@@ -84,7 +85,7 @@ Block const* transformBlock(Block const* block, int turns, int flipAxis, int axi
                 changed=v.x ? "x" : v.y ? "y" : "z";
             }
             if(key=="lever_direction") {
-                if(axis!=1 && (turns&1)) throw std::runtime_error("lever requires Y rotation or a half turn");
+                if(axis!=1 && (turns&1)) throw LocalizedError("clipboard.lever_rotation");
                 if(turns&1) {
                     auto eastWest=changed.find("east_west"),northSouth=changed.find("north_south");
                     if(eastWest!=std::string::npos) changed.replace(eastWest,9,"north_south");
@@ -106,11 +107,11 @@ Block const* transformBlock(Block const* block, int turns, int flipAxis, int axi
             }
             if (key == "weirdo_direction") changed = direction(original,5);
             if (key == "ground_sign_direction") {
-                if(axis!=1 && turns) throw std::runtime_error("standing signs require Y rotation");
+                if(axis!=1 && turns) throw LocalizedError("clipboard.sign_rotation");
                 changed = int(transformYaw(original * 22.5, turns, flipAxis, axis) / 22.5);
             }
             if(key=="rail_direction") {
-                if(axis!=1 && turns) throw std::runtime_error("rails require Y rotation");
+                if(axis!=1 && turns) throw LocalizedError("clipboard.rail_rotation");
                 static constexpr int rotateRail[]{1,0,5,4,2,3,7,8,9,6};
                 static constexpr int flipX[]{0,1,3,2,4,5,7,6,9,8};
                 static constexpr int flipZ[]{0,1,2,3,5,4,9,8,7,6};
@@ -128,7 +129,7 @@ Block const* transformBlock(Block const* block, int turns, int flipAxis, int axi
         }
     }
     auto transformed = Block::tryGetFromRegistry(tag);
-    if (!transformed) throw std::runtime_error("block state cannot be transformed: " + block->getTypeName());
+    if (!transformed) throw LocalizedError("clipboard.transform", block->getTypeName());
     return transformed.as_ptr();
 }
 

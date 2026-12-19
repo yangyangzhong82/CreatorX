@@ -1,3 +1,4 @@
+#include "I18n/Errors.h"
 #include "schematic/JavaNbt.h"
 #include "ll/api/utils/CompressUtils.h"
 #include <fstream>
@@ -19,7 +20,7 @@ public:
     }
 
 private:
-    [[noreturn]] static void invalid() { throw std::runtime_error("invalid Java NBT"); }
+    [[noreturn]] static void invalid() { throw LocalizedError("schematic.java_nbt"); }
 
     std::string_view take(size_t length) {
         if (length > mBytes.size() - mCursor) invalid();
@@ -94,28 +95,28 @@ private:
 
 CompoundTag readJavaNbt(std::filesystem::path const& path) {
     auto size = std::filesystem::file_size(path);
-    if (size > fileLimit) throw std::runtime_error("Java NBT exceeds 256 MiB");
+    if (size > fileLimit) throw LocalizedError("schematic.java_limit");
     std::ifstream input(path, std::ios::binary);
     input.exceptions(std::ios::failbit | std::ios::badbit);
     std::string bytes(size, '\0');
     input.read(bytes.data(), bytes.size());
     if (std::string_view(bytes).starts_with("\x1f\x8b")) {
         auto unpacked = ll::compress_utils::decompress(bytes, ll::compress_utils::CompressFormat::Gzip, fileLimit);
-        if (!unpacked) throw std::runtime_error(unpacked.error().message());
+        if (!unpacked) throw LocalizedError("schematic.java_unpack");
         bytes = std::move(*unpacked);
     }
     LongArrays(bytes, false).convert();
     auto root = CompoundTag::fromBinaryNbt(bytes, false);
-    if (!root) throw std::runtime_error(root.error().message());
+    if (!root) throw LocalizedError("schematic.java_nbt");
     return std::move(*root);
 }
 
 std::string encodeJavaNbt(CompoundTag const& root, bool litematic) {
     auto bytes = root.toBinaryNbt(false);
-    if (bytes.size() > fileLimit) throw std::runtime_error("Java NBT exceeds 256 MiB");
+    if (bytes.size() > fileLimit) throw LocalizedError("schematic.java_limit");
     if (litematic) LongArrays(bytes, true).convert();
     auto packed = ll::compress_utils::compress(bytes);
-    if (!packed) throw std::runtime_error(packed.error().message());
+    if (!packed) throw LocalizedError("schematic.java_pack");
     return std::move(*packed);
 }
 } // namespace creatorx::schematic

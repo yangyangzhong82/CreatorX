@@ -1,4 +1,9 @@
+#include "I18n/Errors.h"
 #include "command/EditCommands.h"
+#include "command/CommandSupport.h"
+#include "ll/api/event/player/PlayerJoinEvent.h"
+#include "ll/api/event/player/PlayerDisconnectEvent.h"
+#include "ll/api/event/world/ServerLevelTickEvent.h"
 
 #include "command/SelectionCommands.h"
 #include "edit/Jobs.h"
@@ -31,17 +36,26 @@
 #include <charconv>
 #include <functional>
 #include <limits>
+#include <unordered_map>
 
 namespace creatorx {
 
-enum class CreatorXBlockId {};
-using BlockId = ll::command::SoftEnum<CreatorXBlockId>;
+enum class CreatorXPlayer {};
+using PlayerName = ll::command::SoftEnum<CreatorXPlayer>;
+enum class CreatorXHelpTopic {};
+using HelpTopic = ll::command::SoftEnum<CreatorXHelpTopic>;
 enum class CreatorXBiomeId {};
 using BiomeId = ll::command::SoftEnum<CreatorXBiomeId>;
 struct BiomeParams { BiomeId biome; };
 
-struct BlockParams {
-    BlockId block;
+struct ReplaceParams {
+    MaskId mask;
+    BlockId pattern;
+};
+
+struct PlayerHistoryParams {
+    ll::command::Optional<int> times;
+    PlayerName player;
 };
 
 struct PatternParams {
@@ -69,7 +83,7 @@ struct RotateParams {
 struct FlipParams {
     ll::command::Optional<core::Direction> direction;
 };
-struct HelpParams { ll::command::Optional<CommandRawText> topic; };
+struct HelpParams { ll::command::Optional<HelpTopic> topic; };
 
 enum class SimpleEditAction { cancel, clearclipboard, clearhistory, menu, reload, history, confirm };
 
@@ -104,11 +118,50 @@ constexpr std::array<std::string_view, 16> commandNames{
     "flip",
     "pastepreview"
 };
-ll::event::ListenerPtr registerListener;
-std::uint64_t generation=0;
+ll::event::ListenerPtr registerListener, joinListener, leaveListener, expiryListener;
 
-// 检查改动上限，必要时弹窗确认，然后提交任务。返回任务是否已提交或已发出确认窗口。
-// onSubmitted 在任务真正提交时调用（确认窗口里点了执行之后）。
+using Clock = std::chrono::steady_clock;
+constexpr auto confirmTimeout = std::chrono::seconds(60);
+struct PendingEdit {
+    std::uint64_t id;
+    int dimension;
+    Clock::time_point expires;
+    std::unique_ptr<exec::Job> job;
+    std::function<void(Player&)> onSubmitted;
+};
+std::unordered_map<mce::UUID, PendingEdit> pendingEdits;
+std::uint64_t nextEditId = 0;
+
+void confirmEdit(Player& player, Feedback const& output) {
+    auto it = pendingEdits.find(player.getUuid());
+    if (it == pendingEdits.end()) {
+        if (getPastePreview(player)) confirmPastePreview(player, output);
+        else output.error(tr("job.confirm_none"));
+        return;
+    }
+    auto& pending = it->second;
+    if (pending.dimension != int(player.getDimensionId()) || Clock::now() >= pending.expires
+        || player.getCommandPermissionLevel() < CommandPermissionLevel::GameDirectors) {
+        pendingEdits.erase(it);
+        output.error(tr("job.confirm_expired"));
+        return;
+    }
+    std::string error;
+    if (!exec::canSubmit(player.getUuid(), error)) {
+        output.error(error);
+        return;
+    }
+    auto edit = std::move(pending);
+    pendingEdits.erase(it);
+    if (!exec::submitJob(player, std::move(edit.job), error)) {
+        output.error(error);
+        return;
+    }
+    if (edit.onSubmitted) edit.onSubmitted(player);
+    output.success(tr("job.started_confirmed"));
+}
+
+// 表单和命令共用同一个待确认任务，提交成功才调用 onSubmitted。
 bool startJob(
     Player&                       player,
     Feedback const&               output,
@@ -132,11 +185,16 @@ bool startJob(
             return false;
         }
         if (onSubmitted) onSubmitted(player);
-        output.success(tr("job.started", changes));
+        if (changes) output.success(tr("job.started", changes));
         return true;
     }
 
-    auto pending = std::make_shared<std::unique_ptr<exec::Job>>(std::move(job));
+    if (cancelPastePreview(player)) output.success(tr("preview.cancelled"));
+    auto id = ++nextEditId;
+    auto inserted = pendingEdits.insert_or_assign(player.getUuid(), PendingEdit{
+        id, int(player.getDimensionId()), Clock::now() + confirmTimeout, std::move(job), std::move(onSubmitted)
+    });
+    if (!inserted.second) output.success(tr("job.confirm_replaced"));
     ll::form::ModalForm form(
         std::string(tr("job.confirm_title")),
         tr("job.confirm_content", changes),
@@ -145,31 +203,77 @@ bool startJob(
     );
     form.sendTo(
         player,
-        [pending, onSubmitted, dimension=int(player.getDimensionId()), expectedGeneration=generation](Player& target, ll::form::ModalFormResult result, ll::form::FormCancelReason) {
-            bool valid=dimension==int(target.getDimensionId()) && generation==expectedGeneration
-                && target.getCommandPermissionLevel()>=CommandPermissionLevel::GameDirectors;
-            if(!valid) { target.sendMessage(tr("preview.expired")); return; }
-            if (result != ll::form::ModalFormSelectedButton::Upper || !*pending) {
+        [id](Player& target, ll::form::ModalFormResult result, ll::form::FormCancelReason) {
+            auto it = pendingEdits.find(target.getUuid());
+            if (it == pendingEdits.end() || it->second.id != id) return;
+            if (!result) {
+                target.sendMessage(tr("job.confirm_pending"));
+            } else if (*result == ll::form::ModalFormSelectedButton::Lower) {
+                pendingEdits.erase(it);
                 target.sendMessage(tr("job.confirm_declined"));
-                return;
+            } else {
+                confirmEdit(target, Feedback(target));
             }
-            std::string error;
-            if (!exec::submitJob(target, std::move(*pending), error)) {
-                target.sendMessage(error);
-                return;
-            }
-            if (onSubmitted) onSubmitted(target);
-            target.sendMessage(tr("job.started_confirmed"));
         }
     );
-    output.success(tr("job.confirm_sent", changes));
+    output.success(tr("job.confirm_sent", changes, confirmTimeout.count()));
     return true;
 }
 
-void runHistoryCommand(Player& player, Feedback const& output, bool undo, std::string_view text) {
+bool submitHistory(Player* player, Feedback const& output, bool undo, int times, std::string_view target) {
+    if (!player && target.empty()) {
+        output.error(tr("history.console_target"));
+        return false;
+    }
+    if (times < 1) {
+        output.error(tr("history.bad_times"));
+        return false;
+    }
+    auto requester = player ? std::optional{player->getUuid()} : std::nullopt;
+    auto owner = requester;
+    auto level = ll::service::getLevel();
+    if (!level) {
+        output.error(tr("job.no_dimension"));
+        return false;
+    }
+    if (!target.empty()) {
+        if (auto other = level->getPlayer(std::string(target))) owner = other->getUuid();
+        else {
+            auto parsed = mce::UUID::tryFromString(target);
+            if (!parsed) {
+                output.error(tr("history.player_missing"));
+                return false;
+            }
+            owner = *parsed;
+        }
+    }
+    std::string error;
+    if (!exec::canSubmit(*owner, error) || (requester && requester != owner && !exec::canSubmit(*requester, error))) {
+        output.error(error);
+        return false;
+    }
+    auto& stack = getSession(*owner).history;
+    auto sets = undo ? stack.popUndo(size_t(times)) : stack.popRedo(size_t(times));
+    if (sets.empty()) {
+        output.error(tr(undo ? "history.nothing_to_undo" : "history.nothing_to_redo"));
+        return false;
+    }
+    auto job = edit::makeHistory(*owner, undo, std::move(sets), requester);
+    if (!exec::submitJob(*owner, requester, std::move(job), error)) {
+        output.error(error);
+        return false;
+    }
+    output.success(tr(undo ? "history.undo_started" : "history.redo_started"));
+    return true;
+}
+
+void runHistoryCommand(CommandOrigin const& origin, CommandOutput& output, bool undo, std::string_view text) {
+    bool console = undo && isConsole(origin);
+    auto* player = console ? nullptr : getCommandPlayer(origin, output);
+    if (!console && !player) return;
     auto tokens = edit::splitTokens(text);
     if (tokens.empty()) {
-        runHistory(player, output, undo, 1);
+        submitHistory(player, output, undo, 1, {});
         return;
     }
     int times = 1;
@@ -199,45 +303,40 @@ void runHistoryCommand(Player& player, Feedback const& output, bool undo, std::s
         output.error(tr("history.player_missing"));
         return;
     }
-    runHistory(player, output, undo, times, target);
+    submitHistory(player, output, undo, times, target);
 }
 
 bool isHandPattern(std::string_view text) { return text == "hand" || text == "offhand"; }
 
-std::optional<PasteOptions> parsePasteFlags(std::string_view flags, Feedback const& output) {
-    PasteOptions options;
-    bool nextMask=false;
-    for (auto token : edit::splitTokens(flags)) {
-        if(nextMask) {options.mask=std::string(flags.substr(token.data()-flags.data()));break;}
-        if(token=="-m") {nextMask=true;continue;}
-        if (token.size() < 2 || token.front() != '-') {
-            output.error(tr("clipboard.bad_flag", token));
-            return std::nullopt;
-        }
-        for (char flag : token.substr(1)) {
-            if (flag == 'a') options.skipAir = true;
-            else if (flag == 'o') options.original = true;
-            else if (flag == 's') options.select = true;
-            else if (flag == 'p') options.preview = true;
-            else if (flag == 'e') options.entities = true;
-            else {
-                output.error(tr("clipboard.bad_flag", token));
-                return std::nullopt;
-            }
-        }
+void runClipboardCommand(
+    Player& player, Feedback const& output, std::string_view name, std::string_view text,
+    std::optional<std::string_view> mask = {}
+) {
+    bool paste = name == "paste";
+    bool cut = name == "cut";
+    auto usage = paste ? "help.paste" : cut ? "help.cut" : "clipboard.copy_usage";
+    auto args = parseFlags(text, paste ? "aospem" : "em", usage, output, mask);
+    if (!args) return;
+    if (!cut && !args->positional.empty()) {
+        output.error(tr(usage));
+        return;
     }
-    if(nextMask && !options.mask) {output.error(tr("mask.empty"));return std::nullopt;}
-    return options;
-}
-
-template <class Params = ll::command::EmptyParam>
-auto subOverload(ll::command::CommandHandle& handle, std::string_view name, bool subcommand) {
-    auto overload = handle.overload<Params>();
-    if (subcommand) (void)overload.text(name);
-    return overload;
+    if (paste) {
+        PasteOptions options{args->has('a'), args->has('o'), args->has('s'), args->has('p'), args->has('e')};
+        if (args->mask) options.mask = std::string(*args->mask);
+        pasteClipboard(player, output, std::move(options));
+    } else {
+        auto pattern = args->join();
+        copySelection(player, output, cut, pattern.empty() ? std::nullopt : std::optional<std::string_view>{pattern},
+                      args->mask, args->has('e'));
+    }
 }
 
 void executeSimpleEdit(SimpleEditAction action, CommandOrigin const& origin, CommandOutput& output) {
+    if (action == SimpleEditAction::reload && isConsole(origin)) {
+        reloadConfiguration(output);
+        return;
+    }
     auto* player = getCommandPlayer(origin, output);
     if (!player) return;
     switch (action) {
@@ -261,7 +360,7 @@ void executeSimpleEdit(SimpleEditAction action, CommandOrigin const& origin, Com
         output.success(getSession(*player).history.describe());
         break;
     case SimpleEditAction::confirm:
-        confirmPastePreview(*player, output);
+        confirmEdit(*player, output);
         break;
     }
 }
@@ -289,102 +388,96 @@ void registerEditCommand(ll::command::CommandHandle& handle, std::string_view na
         return;
     }
 
-    if(name=="gmask") {
-        subOverload<OptionalPatternParams>(handle,name,subcommand).optional("pattern").execute([](Origin origin,Output output,OptionalPatternParams const& args) {
-            auto* player=getCommandPlayer(origin,output);
-            if(!player) return;
-            auto& session=getSession(*player);
-            std::string text=args.pattern ? args.pattern->mText : "";
-            if(text.find_first_not_of(" \t")==std::string::npos || text=="off") {
-                session.globalMask.reset(); session.globalMaskText.clear();
-                output.success(tr("mask.global_cleared"));
-            } else {
-                std::string error;
-                auto mask=edit::Mask::parse(text,*player,error);
-                if(!mask) {output.error(error);return;}
-                session.globalMask=std::move(mask); session.globalMaskText=text;
-                output.success(tr("mask.global_set",text));
-            }
-            saveSession(player->getUuid());
-        });
-        return;
-    }
-    if (name == "set") {
-        subOverload<BlockParams>(handle, name, subcommand)
-            .required("block")
-            .execute([](Origin origin, Output output, BlockParams const& args) {
-                if (auto* player = getCommandPlayer(origin, output)) {
-                    regionEdit(*player, output, core::BoxShape::all, args.block, std::nullopt);
-                }
-            });
-    }
-    if (name == "set" || name == "walls" || name == "faces" || name == "outline") {
-        auto shape = name == "set" ? core::BoxShape::all : name == "walls" ? core::BoxShape::walls : core::BoxShape::faces;
-        subOverload<PatternParams>(handle, name, subcommand)
-            .required("pattern")
-            .execute([shape](Origin origin, Output output, PatternParams const& args) {
-                if (auto* player = getCommandPlayer(origin, output)) {
-                    regionEdit(*player, output, shape, args.pattern.mText, std::nullopt);
-                }
-            });
-    } else if (name == "replace") {
-        subOverload<PatternParams>(handle, name, subcommand)
-            .required("pattern")
-            .execute([](Origin origin, Output output, PatternParams const& args) {
-                if (auto* player = getCommandPlayer(origin, output)) replaceBlocks(*player, output, args.pattern.mText);
-            });
-    } else if (name == "copy") {
-        subOverload<FlagsParams>(handle, name, subcommand).optional("flags").execute([](Origin origin, Output output, FlagsParams const& args) {
-            if (auto* player = getCommandPlayer(origin, output)) {
-                auto options=parsePasteFlags(args.flags ? std::string_view(args.flags->mText) : std::string_view{},output);
-                if(options && (options->skipAir || options->original || options->select || options->preview)) {output.error(tr("clipboard.copy_usage"));return;}
-                if(options) copySelection(*player,output,false,{},options->mask ? std::optional<std::string_view>(*options->mask) : std::nullopt,options->entities);
-            }
-        });
-    } else if (name == "cut") {
-        subOverload<OptionalPatternParams>(handle, name, subcommand)
-            .optional("pattern")
-            .execute([](Origin origin, Output output, OptionalPatternParams const& args) {
-                auto* player = getCommandPlayer(origin, output);
-                if (!player) return;
-                std::string pattern;
-                std::optional<std::string_view> mask;
-                bool entities=false;
-                if(args.pattern) {
-                    auto text=std::string_view(args.pattern->mText);
-                    auto tokens=edit::splitTokens(text);
-                    for(size_t i=0;i<tokens.size();++i) {
-                        if(tokens[i]=="-e") entities=true;
-                        else if(tokens[i]=="-m") {
-                            if(++i>=tokens.size()) {output.error(tr("mask.empty"));return;}
-                            mask=text.substr(tokens[i].data()-text.data()); break;
-                        } else {
-                            if (!pattern.empty()) pattern += ' ';
-                            pattern += tokens[i];
-                        }
+    if (name == "gmask" || name == "replace" || name == "set" || name == "walls" || name == "faces" || name == "outline") {
+        auto run = [name](Origin origin, Output output, std::string_view text) {
+            auto* player = getCommandPlayer(origin, output);
+            if (!player) return;
+            if (name == "gmask") {
+                auto& session = getSession(*player);
+                if (text.find_first_not_of(" \t") == std::string_view::npos || text == "off") {
+                    session.globalMask.reset();
+                    session.globalMaskText.clear();
+                    output.success(tr("mask.global_cleared"));
+                } else {
+                    std::string error;
+                    auto mask = edit::Mask::parse(text, *player, error);
+                    if (!mask) {
+                        output.error(error);
+                        return;
                     }
+                    session.globalMask = std::move(mask);
+                    session.globalMaskText = text;
+                    output.success(tr("mask.global_set", text));
                 }
-                auto patternText = pattern.empty() ? std::nullopt : std::optional<std::string_view>{pattern};
-                copySelection(*player, output, true, patternText, mask, entities);
+                saveSession(player->getUuid());
+            } else if (name == "replace") {
+                replaceBlocks(*player, output, text);
+            } else {
+                auto shape = name == "set" ? core::BoxShape::all : name == "walls" ? core::BoxShape::walls : core::BoxShape::faces;
+                regionEdit(*player, output, shape, text, std::nullopt);
+            }
+        };
+        if (name == "gmask") {
+            subOverload<MaskParams>(handle, name, subcommand).required("mask")
+                .execute([run](Origin origin, Output output, MaskParams const& args) { run(origin, output, args.mask); });
+        } else {
+            subOverload<BlockParams>(handle, name, subcommand).required("block")
+                .execute([run](Origin origin, Output output, BlockParams const& args) { run(origin, output, args.block); });
+        }
+        if (name == "replace") {
+            subOverload<ReplaceParams>(handle, name, subcommand).required("mask").required("pattern")
+                .execute([run](Origin origin, Output output, ReplaceParams const& args) {
+                    run(origin, output, args.mask + " " + args.pattern);
+                });
+        }
+        if (name == "gmask") {
+            subOverload<OptionalPatternParams>(handle, name, subcommand).optional("pattern")
+                .execute([run](Origin origin, Output output, OptionalPatternParams const& args) {
+                    run(origin, output, args.pattern ? std::string_view(args.pattern->mText) : std::string_view{});
+                });
+        } else {
+            subOverload<PatternParams>(handle, name, subcommand).required("pattern")
+                .execute([run](Origin origin, Output output, PatternParams const& args) { run(origin, output, args.pattern.mText); });
+        }
+    } else if (name == "copy" || name == "cut" || name == "paste") {
+        subOverload<MaskOptions>(handle, name, subcommand).text("-m").required("mask").optional("tail")
+            .execute([name](Origin origin, Output output, MaskOptions const& args) {
+                if (auto* player = getCommandPlayer(origin, output)) {
+                    runClipboardCommand(*player, output, name, args.tailText(), args.mask);
+                }
             });
-    } else if (name == "paste") {
-        subOverload<FlagsParams>(handle, name, subcommand)
-            .optional("flags")
-            .execute([](Origin origin, Output output, FlagsParams const& args) {
-                auto* player = getCommandPlayer(origin, output);
-                if (!player) return;
-                auto options =
-                    parsePasteFlags(args.flags ? std::string_view(args.flags->mText) : std::string_view{}, output);
-                if (options) pasteClipboard(*player, output, *options);
+        if (name == "cut") {
+            subOverload<BlockWithOptions>(handle, name, subcommand).required("block").optional("options")
+                .execute([name](Origin origin, Output output, BlockWithOptions const& args) {
+                    if (auto* player = getCommandPlayer(origin, output)) {
+                        runClipboardCommand(*player, output, name, args.arguments());
+                    }
+                });
+        }
+        subOverload<FlagsParams>(handle, name, subcommand).optional("flags")
+            .execute([name](Origin origin, Output output, FlagsParams const& args) {
+                if (auto* player = getCommandPlayer(origin, output)) {
+                    runClipboardCommand(*player, output, name, args.flags ? std::string_view(args.flags->mText) : std::string_view{});
+                }
             });
     } else if (name == "undo" || name == "redo") {
-        subOverload<HistoryParams>(handle, name, subcommand)
-            .optional("timesOrPlayer")
-            .execute([undo = name == "undo"](Origin origin, Output output, HistoryParams const& args) {
-                if (auto* player = getCommandPlayer(origin, output)) {
-                    auto text = args.timesOrPlayer ? std::string_view(args.timesOrPlayer->mText) : std::string_view{};
-                    runHistoryCommand(*player, output, undo, text);
-                }
+        bool undo = name == "undo";
+        auto named = [undo](Origin origin, Output output, PlayerHistoryParams const& args) {
+            if (args.player.find_first_not_of(" \t") == std::string::npos) {
+                output.error(tr("history.player_missing"));
+                return;
+            }
+            auto text = args.times ? std::to_string(*args.times) + " " : std::string{};
+            if (args.player.find(' ') != std::string::npos && !args.player.starts_with('"')) text += '"' + args.player + '"';
+            else text += args.player;
+            runHistoryCommand(origin, output, undo, text);
+        };
+        subOverload<PlayerHistoryParams>(handle, name, subcommand).required("player").execute(named);
+        subOverload<PlayerHistoryParams>(handle, name, subcommand).required("times").required("player").execute(named);
+        subOverload<HistoryParams>(handle, name, subcommand).optional("timesOrPlayer")
+            .execute([undo](Origin origin, Output output, HistoryParams const& args) {
+                auto text = args.timesOrPlayer ? std::string_view(args.timesOrPlayer->mText) : std::string_view{};
+                runHistoryCommand(origin, output, undo, text);
             });
     } else if (name == "rotate") {
         subOverload<RotateParams>(handle, name, subcommand)
@@ -412,7 +505,7 @@ void registerEditCommand(ll::command::CommandHandle& handle, std::string_view na
     } else if(name=="help") {
         subOverload<HelpParams>(handle,name,subcommand).optional("topic").execute([](Origin origin,Output output,HelpParams const& args) {
             if(!getCommandPlayer(origin,output)) return;
-            auto key=args.topic ? "help."+args.topic->mText : "help.index";
+            auto key = args.topic ? "help." + *args.topic : "help.index";
             auto message=tr(key);
             if(message==key) output.error(tr("help.unknown"));
             else output.success(message);
@@ -427,16 +520,22 @@ void registerCommands(CommandRegistry& registry) {
     for (size_t i = 0; i < fullIds; ++i) {
         if (blockIds[i].starts_with("minecraft:")) blockIds.push_back(blockIds[i].substr(10));
     }
-    constexpr auto enumName = ll::command::enum_name_v<BlockId>;
-    if (registrar.hasSoftEnum(enumName)) registrar.setSoftEnumValues(enumName, std::move(blockIds));
-    else registrar.tryRegisterSoftEnum(enumName, std::move(blockIds));
-
+    blockIds.insert(blockIds.end(), {"hand", "offhand"});
+    auto masks = blockIds;
+    masks.insert(masks.end(), {"#existing", "#solid", "#air", "#surface"});
+    updateSuggestions<MaskId>(std::move(masks));
+    blockIds.push_back("#clipboard");
+    updateSuggestions<BlockId>(std::move(blockIds));
+    updateSuggestions<HelpTopic>(I18n::getInstance().helpTopics());
+    std::vector<std::string> players;
     if (auto level = ll::service::getLevel()) {
-        auto biomes = edit::registeredBiomeIds(*level);
-        constexpr auto biomeEnum = ll::command::enum_name_v<BiomeId>;
-        if (registrar.hasSoftEnum(biomeEnum)) registrar.setSoftEnumValues(biomeEnum, std::move(biomes));
-        else registrar.tryRegisterSoftEnum(biomeEnum, std::move(biomes));
+        updateSuggestions<BiomeId>(edit::registeredBiomeIds(*level));
+        level->forEachPlayer(std::function<bool(Player&)>([&](Player& player) {
+            players.push_back(player.getRealName());
+            return true;
+        }));
     }
+    updateSuggestions<PlayerName>(std::move(players));
 
     auto& cx = registrar.getOrCreateCommand("cx", std::string(tr("command.cx")), CommandPermissionLevel::GameDirectors);
     // 共用一个重载，减少进入存档时原版解析器注册的规则。
@@ -447,7 +546,7 @@ void registerCommands(CommandRegistry& registry) {
     );
 
     auto registerShortCommand = [&](std::string_view name, auto&& addOverloads) {
-        if (!config.command.shortCommands || registry.findCommand(std::string(name))) return;
+        if (!shortCommandAvailable(registry, name)) return;
         auto description = std::string(tr(fmt::format("command.{}", name)));
         auto& handle =
             registrar.getOrCreateCommand(std::string(name), description, CommandPermissionLevel::GameDirectors);
@@ -481,6 +580,7 @@ bool reloadConfiguration(Feedback const& output) {
     refreshEnhancementOptions();
     if(auto level=ll::service::getLevel()) level->forEachPlayer(std::function<bool(Player&)>([](Player& player) {
         clearSelectionOutline(player);
+        if (pendingEdits.erase(player.getUuid())) player.sendMessage(tr("job.confirm_declined"));
         cancelPastePreview(player);
         if(auto session=findSession(player.getUuid())) if(session->showOutline && session->dimension==int(player.getDimensionId())) showSelectionOutline(player,session->cuboid);
         return true;
@@ -651,6 +751,7 @@ bool pasteClipboard(Player& player, Feedback const& output, PasteOptions options
         output.error(tr("job.too_many_changes", clipboard->volume(), config.limits.maxChangesPerOperation));
         return false;
     }
+    if (pendingEdits.erase(player.getUuid())) output.success(tr("job.confirm_declined"));
     showPastePreview(player, std::move(placement));
     output.success(tr("preview.ready", config.visual.previewSeconds));
     return true;
@@ -679,8 +780,8 @@ bool adjustPastePreview(Player& player, Feedback const& output, core::Vec3i offs
     auto placement = *current;
     try {
         placement.clipboard = edit::rotateClipboard(placement.clipboard, rotation / 90);
-    } catch (std::exception const& error) {
-        output.error(tr("advanced.failed", error.what()));
+    } catch (std::exception const&) {
+        output.error(currentErrorMessage());
         return false;
     }
     auto box = placementBox(player, output, placement.min, offset, placement.clipboard->size);
@@ -692,43 +793,12 @@ bool adjustPastePreview(Player& player, Feedback const& output, core::Vec3i offs
 }
 
 bool runHistory(Player& player, Feedback const& output, bool undo, int times, std::string_view target) {
-    if (times < 1) {
-        output.error(tr("history.bad_times"));
-        return false;
-    }
-    std::string error;
-    if (!exec::canSubmit(player.getUuid(), error)) {
-        output.error(error);
-        return false;
-    }
-    auto uuid=player.getUuid();
-    if(!target.empty()) {
-        if(auto other=player.getLevel().getPlayer(std::string(target))) uuid=other->getUuid();
-        else {
-            auto parsed=mce::UUID::tryFromString(target);
-            if(!parsed) {output.error(tr("history.player_missing"));return false;}
-            uuid=*parsed;
-        }
-    }
-    if(uuid!=player.getUuid() && exec::hasJob(uuid)) {output.error(tr("job.busy"));return false;}
-    auto& stack = getSession(uuid).history;
-    auto  sets  = undo ? stack.popUndo(size_t(times)) : stack.popRedo(size_t(times));
-    if (sets.empty()) {
-        output.error(tr(undo ? "history.nothing_to_undo" : "history.nothing_to_redo"));
-        return false;
-    }
-    auto job = edit::makeHistory(uuid, undo, std::move(sets),player.getUuid());
-    if (!exec::submitJob(player, std::move(job), error,uuid)) {
-        // 提交失败时任务被销毁，finish 不会把记录放回去；canSubmit 已检查过，正常走不到这里。
-        output.error(error);
-        return false;
-    }
-    output.success(tr(undo ? "history.undo_started" : "history.redo_started"));
-    return true;
+    return submitHistory(&player, output, undo, times, target);
 }
 
 void cancelPlayerJob(Player& player, Feedback const& output) {
-    if (cancelPastePreview(player)) output.success(tr("preview.cancelled"));
+    if (pendingEdits.erase(player.getUuid())) output.success(tr("job.confirm_declined"));
+    else if (cancelPastePreview(player)) output.success(tr("preview.cancelled"));
     else if (exec::cancelJob(player.getUuid())) output.success(tr("job.cancel_requested"));
     else output.error(tr("job.none"));
 }
@@ -758,7 +828,7 @@ bool rotateClipboard(Player& player, Feedback const& output, int quarterTurns,in
         result=edit::rotateClipboard(result,z/90,2);
         clipboard=std::move(result);
     }
-    catch (std::exception const& error) { output.error(tr("advanced.failed", error.what())); return false; }
+    catch (std::exception const&) { output.error(currentErrorMessage()); return false; }
     output.success(tr("clipboard.rotated",quarterTurns,x,z));
     saveClipboard(player.getUuid());
     return true;
@@ -772,14 +842,36 @@ bool flipClipboard(Player& player, Feedback const& output, core::Direction direc
     }
     if (direction == core::Direction::me) direction = facingDirection(player);
     try { clipboard = edit::flipClipboard(clipboard, direction); }
-    catch (std::exception const& error) { output.error(tr("advanced.failed", error.what())); return false; }
+    catch (std::exception const&) { output.error(currentErrorMessage()); return false; }
     output.success(tr("clipboard.flipped"));
     saveClipboard(player.getUuid());
     return true;
 }
 
 void enableEditCommands() {
-    ++generation;
+    auto& bus = ll::event::EventBus::getInstance();
+    joinListener = bus.emplaceListener<ll::event::PlayerJoinEvent>([](auto& event) {
+        ll::command::CommandRegistrar::getServerInstance().addSoftEnumValues(
+            ll::command::enum_name_v<PlayerName>, {event.self().getRealName()}
+        );
+    });
+    leaveListener = bus.emplaceListener<ll::event::PlayerDisconnectEvent>([](auto& event) {
+        pendingEdits.erase(event.self().getUuid());
+        ll::command::CommandRegistrar::getServerInstance().removeSoftEnumValues(
+            ll::command::enum_name_v<PlayerName>, {event.self().getRealName()}
+        );
+    });
+    expiryListener = bus.emplaceListener<ll::event::ServerLevelTickEvent>([ticks = 0](auto& event) mutable {
+        if (pendingEdits.empty() || ++ticks < 20) return;
+        ticks = 0;
+        std::erase_if(pendingEdits, [&](auto const& entry) {
+            auto* player = event.level().getPlayer(entry.first);
+            if (!player) return true;
+            if (Clock::now() < entry.second.expires && int(player->getDimensionId()) == entry.second.dimension) return false;
+            player->sendMessage(tr("job.confirm_expired"));
+            return true;
+        });
+    });
     registerListener = ll::event::EventBus::getInstance().emplaceListener<ll::event::ServerCommandRegisterEvent>(
         [](auto& event) { registerCommands(event.commandRegistry()); },
         ll::event::EventPriority::Low
@@ -788,9 +880,11 @@ void enableEditCommands() {
 }
 
 void disableEditCommands() {
-    ++generation;
-    if (registerListener) ll::event::EventBus::getInstance().removeListener(registerListener);
-    registerListener.reset();
+    pendingEdits.clear();
+    for (auto* listener : {&registerListener, &joinListener, &leaveListener, &expiryListener}) {
+        if (*listener) ll::event::EventBus::getInstance().removeListener(*listener);
+        listener->reset();
+    }
 }
 
 } // namespace creatorx

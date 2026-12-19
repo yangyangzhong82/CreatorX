@@ -1,4 +1,7 @@
+#include "I18n/Errors.h"
 #include "command/AdvancedCommands.h"
+#include "command/CommandSupport.h"
+#include "ll/api/event/world/ServerLevelTickEvent.h"
 #include "command/EditCommands.h"
 #include "command/SelectionCommands.h"
 #include "edit/Jobs.h"
@@ -36,13 +39,23 @@ enum class AdvancedAction {
     count, distr, hollow, overlay, center, sphere, hsphere, cyl, hcyl, pyramid, hpyramid, move, stack
 };
 
-struct AdvancedSubcommand {
-    AdvancedAction action;
-    ll::command::Optional<CommandRawText> arguments;
+struct TransferArgs {
+    ll::command::Optional<int> amount;
+    core::Direction direction;
+    ll::command::Optional<CommandRawText> flags;
 };
 
+struct HollowArgs {
+    int thickness;
+    BlockId block;
+    ll::command::Optional<CommandRawText> flags;
+};
+
+enum class CreatorXSchematic {};
+using SchematicName = ll::command::SoftEnum<CreatorXSchematic>;
 struct SchematicFileArgs {
-    CommandRawText fileAndOptions;
+    SchematicName file;
+    ll::command::Optional<CommandRawText> options;
 };
 
 struct SchematicListArgs {
@@ -50,12 +63,22 @@ struct SchematicListArgs {
 };
 
 namespace {
-ll::event::ListenerPtr listener;
+ll::event::ListenerPtr listener, writeListener;
+std::vector<std::shared_future<void>> backgroundWrites;
+
+void refreshSchematicNames() {
+    try {
+        updateSuggestions<SchematicName>(schematic::listFiles());
+    } catch (std::filesystem::filesystem_error const& error) {
+        logger.warn(tr("storage.failed", error.what()));
+    }
+}
+
 std::unique_ptr<ll::thread::ThreadPoolExecutor> schematicReader;
 int integer(std::string_view value, int min = 1, int max = 512) {
     int result;
     auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), result);
-    if (ec != std::errc{} || end != value.data() + value.size() || result < min || result > max) throw std::runtime_error(tr("advanced.bad_number", min, max));
+    if (ec != std::errc{} || end != value.data() + value.size() || result < min || result > max) throw UserError(tr("advanced.bad_number", min, max));
     return result;
 }
 
@@ -68,7 +91,7 @@ core::Box shapeBounds(core::Vec3i center, int rx, int rz, int bottom, int top) {
     auto offset = [](int coordinate, int delta) {
         auto value = std::int64_t(coordinate) + delta;
         if (!std::in_range<int>(value) || value == std::numeric_limits<int>::max()) {
-            throw std::runtime_error(std::string(tr("advanced.shape_coordinates")));
+            throw LocalizedError("advanced.shape_coordinates");
         }
         return int(value);
     };
@@ -107,6 +130,7 @@ public:
                 if (mWrite.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return exec::JobState::running;
                 try {
                     mWrite.get();
+                    refreshSchematicNames();
                 } catch (std::system_error const& error) {
                     if (error.code() != std::errc::file_exists) throw;
                     mError = tr("schematic.file_created");
@@ -131,20 +155,21 @@ public:
                 }
             }
             return exec::JobState::done;
-        } catch (std::exception const& error) {
-            mError = tr("advanced.failed", error.what());
+        } catch (std::exception const&) {
+            mError = currentErrorMessage();
             return exec::JobState::failed;
         }
     }
 
     void finish(Player* player, exec::JobEnd end) override {
+        if (end == exec::JobEnd::cancelled && mWrite.valid() && writeListener) backgroundWrites.push_back(mWrite);
         if (!player) return;
         if (end == exec::JobEnd::failed) {
             player->sendMessage(mError);
             return;
         }
         if (end == exec::JobEnd::cancelled) {
-            player->sendMessage(tr(mWrite.valid() ? "schematic.save_continues" : "inspect.cancelled"));
+            player->sendMessage(tr(mWrite.valid() ? "schematic.save_continues" : "schematic.cancelled"));
             return;
         }
         if (mSkipped) player->sendMessage(tr("schematic.unknown_blocks", mSkipped));
@@ -190,12 +215,11 @@ std::unique_ptr<exec::Job> saveSchematic(
 std::future<SchematicSource> readSchematic(std::filesystem::path const& path, FileFormat format) {
     if (!schematicReader) schematicReader = std::make_unique<ll::thread::ThreadPoolExecutor>("CreatorX Schematic", 2);
     auto task = std::make_shared<std::packaged_task<SchematicSource()>>(
-        [path, format, write = storage::pendingWrite(path), limit = config.limits.maxSelectionVolume,
-         missing = std::string(tr("schematic.missing")), tooLarge = std::string(tr("schematic.too_large"))]() -> SchematicSource {
+        [path, format, write = storage::pendingWrite(path), limit = config.limits.maxSelectionVolume]() -> SchematicSource {
             if (write.valid()) write.get();
-            if (!std::filesystem::is_regular_file(path)) throw std::runtime_error(missing);
+            if (!std::filesystem::is_regular_file(path)) throw LocalizedError("schematic.missing");
             if (javaFormat(format)) return schematic::readJavaStructure(path, format == FileFormat::litematic, limit);
-            if (std::filesystem::file_size(path) > 256ull * 1024 * 1024) throw std::runtime_error(tooLarge);
+            if (std::filesystem::file_size(path) > 256ull * 1024 * 1024) throw LocalizedError("schematic.too_large");
             return storage::readNbt(path);
         }
     );
@@ -224,14 +248,14 @@ bool runSchematic(
     core::CuboidSelection* selection = nullptr;
     if (action == "save") {
         clipboard = getSession(player).clipboard;
-        if (!clipboard) throw std::runtime_error(std::string(tr("clipboard.empty")));
+        if (!clipboard) throw LocalizedError("clipboard.empty");
     } else if (action == "export") {
         selection = completeSelection(player, output);
         if (!selection) return false;
     }
     if (!confirmed && (deleting || writing)) {
         bool exists = storage::pendingWrite(path).valid() || std::filesystem::exists(path);
-        if (deleting && !exists) throw std::runtime_error(std::string(tr("schematic.missing")));
+        if (deleting && !exists) throw LocalizedError("schematic.missing");
         if (exists) {
             auto filename = path.filename().u8string();
             ll::form::ModalForm form(
@@ -243,7 +267,10 @@ bool runSchematic(
             bool sent = form.sendTo(player, [
                 action = std::string(action), name = std::move(name), extension = std::move(extension), skipAir, entities
             ](Player& target, ll::form::ModalFormResult result, ll::form::FormCancelReason) {
-                if (result != ll::form::ModalFormSelectedButton::Upper) return;
+                if (result != ll::form::ModalFormSelectedButton::Upper) {
+                    target.sendMessage(tr("schematic.cancelled"));
+                    return;
+                }
                 if (target.getCommandPermissionLevel() < CommandPermissionLevel::GameDirectors) {
                     target.sendMessage(tr("command.no_permission"));
                     return;
@@ -275,11 +302,12 @@ bool runSchematic(
         job = std::make_unique<SchematicJob>(owner, readSchematic(path, format), placement);
     } else if (action == "delete") {
         storage::waitForWrite(path);
-        if (!std::filesystem::remove(path)) throw std::runtime_error(std::string(tr("schematic.missing")));
+        if (!std::filesystem::remove(path)) throw LocalizedError("schematic.missing");
+        refreshSchematicNames();
         output.success(tr("schematic.done"));
         return true;
     } else {
-        throw std::runtime_error(std::string(tr("schematic.usage")));
+        throw LocalizedError("schematic.usage");
     }
 
     if (exec::submitJob(player, std::move(job), error)) return true;
@@ -288,54 +316,51 @@ bool runSchematic(
 }
 
 void runSchematicFile(Player& player, Feedback const& output, std::string_view action, std::string_view raw) {
-    auto tokens = edit::splitTokens(raw);
-    if (tokens.empty()) throw std::runtime_error(std::string(tr("schematic.usage")));
+    auto allowed = action == "place" ? "ae" : action == "export" ? "e" : "";
+    auto args = parseFlags(raw, allowed, "schematic.usage", output);
+    if (!args) return;
+    auto const& tokens = args->positional;
+    if (tokens.empty() || tokens.size() > 2) throw LocalizedError("schematic.usage");
     auto file = tokens.front();
     if (file.size() >= 2 && file.front() == '"' && file.back() == '"') file = file.substr(1, file.size() - 2);
-    std::string format;
-    bool skipAir = false, entities = false;
-    for (size_t i = 1; i < tokens.size(); ++i) {
-        auto token = tokens[i];
-        if (token == "-a" && action == "place") skipAir = true;
-        else if (token == "-e" && (action == "export" || action == "place")) entities = true;
-        else if (!token.starts_with('-') && format.empty()) format = token;
-        else throw std::runtime_error(std::string(tr("schematic.usage")));
-    }
-    if (format.empty()) format = action == "export" || action == "place" ? "mcstructure" : "cxs";
-    executeSchematic(player, output, action, std::string(file), std::move(format), skipAir, entities);
+    std::string format = tokens.size() == 2 ? std::string(tokens[1])
+        : action == "export" || action == "place" ? "mcstructure" : "cxs";
+    executeSchematic(player, output, action, std::string(file), std::move(format), args->has('a'), args->has('e'));
 }
 
-void execute(Player& player, Feedback const& output, std::string_view name, std::string_view raw) {
-    auto tokens = edit::splitTokens(raw);
-    if (name == "move" || name == "stack") {
+void execute(
+    Player& player, Feedback const& output, std::string_view name, std::string_view raw,
+    std::optional<std::string_view> suppliedMask
+) {
+    bool transfer = name == "move" || name == "stack";
+    bool sphere = name == "sphere" || name == "hsphere";
+    bool region = name == "hollow" || name == "overlay" || name == "center";
+    auto allowed = transfer ? "asem" : sphere ? "crm" : region ? "m"
+                 : name == "distr" ? "c" : name == "count" ? "" : "cm";
+    auto args = parseFlags(raw, allowed, "help." + std::string(name), output, suppliedMask);
+    if (!args) return;
+    auto const& tokens = args->positional;
+    if (transfer) {
         auto selection = completeSelection(player, output);
         if (!selection) return;
         int amount = 1;
         size_t cursor = 0;
-        if (!tokens.empty() && !tokens[0].starts_with('-')
-            && tokens[0].find_first_not_of("0123456789") == std::string_view::npos) { amount = integer(tokens[0],1,4096); cursor = 1; }
-        auto view = player.getViewVector();
-        core::Vec3i dir{};
-        if (std::abs(view.y) >= std::max(std::abs(view.x),std::abs(view.z))) dir.y = view.y > 0 ? 1 : -1;
-        else if (std::abs(view.x) >= std::abs(view.z)) dir.x = view.x > 0 ? 1 : -1;
-        else dir.z = view.z > 0 ? 1 : -1;
-        bool skipAir = false, select = false, includeEntities = false;
+        if (!tokens.empty() && tokens[0].find_first_not_of("0123456789") == std::string_view::npos) {
+            amount = integer(tokens[cursor++], 1, 4096);
+        }
+        auto direction = core::Direction::me;
+        if (cursor < tokens.size()) {
+            auto parsed = magic_enum::enum_cast<core::Direction>(tokens[cursor++]);
+            if (!parsed || cursor != tokens.size()) throw LocalizedError("advanced.transfer_usage");
+            direction = *parsed;
+        }
+        if (direction == core::Direction::me) direction = facingDirection(player);
+        auto dir = directionOffset(direction, 1);
         std::optional<edit::Mask> mask;
-        for (;cursor<tokens.size();++cursor) {
-            auto token = tokens[cursor];
-            if (token == "north") dir={0,0,-1}; else if (token=="south") dir={0,0,1};
-            else if (token=="east") dir={1,0,0}; else if(token=="west") dir={-1,0,0};
-            else if(token=="up") dir={0,1,0}; else if(token=="down") dir={0,-1,0};
-            else if(token=="-a") skipAir=true; else if(token=="-s") select=true;
-            else if (token == "-e") includeEntities = true;
-            else if (token == "-m") {
-                if (++cursor == tokens.size()) throw std::runtime_error(std::string(tr("mask.empty")));
-                std::string error;
-                mask = edit::Mask::parse(raw.substr(tokens[cursor].data() - raw.data()), player, error);
-                if (!mask) throw std::runtime_error(error);
-                break;
-            }
-            else throw std::runtime_error(std::string(tr("advanced.transfer_usage")));
+        if (args->mask) {
+            std::string error;
+            mask = edit::Mask::parse(*args->mask, player, error);
+            if (!mask) throw UserError(error);
         }
         auto source=*selection->box();
         auto size=source.size();
@@ -345,13 +370,13 @@ void execute(Player& player, Feedback const& output, std::string_view name, std:
         auto delta=core::Vec3i{offset.x*copies,offset.y*copies,offset.z*copies};
         auto destination=source.shifted(delta);
         auto const& height=*player.getDimension().mHeightRange;
-        if(destination.min.y<height.mMin || destination.max.y>=height.mMax) throw std::runtime_error(std::string(tr("clipboard.out_of_height")));
+        if(destination.min.y<height.mMin || destination.max.y>=height.mMax) throw LocalizedError("clipboard.out_of_height");
         auto changed=source.volume()*(copies+(move ? 1 : 0));
         auto job = edit::makeTransfer(
-            player.getUuid(), player.getDimensionId(), source, offset, copies, move, skipAir, std::move(mask), includeEntities
+            player.getUuid(), player.getDimensionId(), source, offset, copies, move, args->has('a'), std::move(mask), args->has('e')
         );
         std::function<void(Player&)> follow;
-        if(select) {
+        if (args->has('s')) {
             auto selected=*selection;
             selected.shift(delta);
             follow=[selected=std::move(selected)](Player& target) {selectRegion(target,selected);};
@@ -359,9 +384,10 @@ void execute(Player& player, Feedback const& output, std::string_view name, std:
         submitEditJob(player,output,std::move(job),changed,std::move(follow));
         return;
     }
-    if (name == "distr" && raw == "-c") {
+    if (name == "distr" && !tokens.empty()) throw LocalizedError("help.distr");
+    if (name == "distr" && args->has('c')) {
         auto clipboard = getSession(player).clipboard;
-        if (!clipboard) throw std::runtime_error(std::string(tr("clipboard.empty")));
+        if (!clipboard) throw LocalizedError("clipboard.empty");
         std::string error;
         if(!exec::submitJob(player,edit::makeClipboardInspect(player.getUuid(),std::move(clipboard)),error)) output.error(error);
         return;
@@ -373,7 +399,7 @@ void execute(Player& player, Feedback const& output, std::string_view name, std:
         if (name == "count") {
             std::string error;
             mask = edit::Mask::parse(raw, player, error);
-            if (!mask) throw std::runtime_error(error);
+            if (!mask) throw UserError(error);
         }
         auto job = edit::makeInspect(player.getUuid(), player.getDimensionId(), *selection->box(), std::move(mask));
         std::string error;
@@ -386,17 +412,18 @@ void execute(Player& player, Feedback const& output, std::string_view name, std:
     }
     core::Box box;
     edit::EditFilter filter;
-    std::string_view patternText;
-    std::string_view maskText;
+    std::string patternText;
+    auto maskText = args->mask.value_or(std::string_view{});
     bool neighbors=false;
-    if (name == "hollow" || name == "overlay" || name == "center") {
+    if (region) {
         auto selection = completeSelection(player, output);
         if (!selection) return;
         box = *selection->box();
         if (name == "hollow") {
             bool hasThickness=!tokens.empty() && tokens[0].find_first_not_of("0123456789")==std::string_view::npos;
             int thickness=hasThickness ? integer(tokens[0]) : 1;
-            patternText=hasThickness ? (tokens.size()>1 ? raw.substr(tokens[1].data()-raw.data()) : std::string_view("air")) : (tokens.empty() ? std::string_view("air") : raw);
+            patternText = args->join(hasThickness ? 1 : 0);
+            if (patternText.empty()) patternText = "air";
             filter = [box, thickness](BlockSource&, core::Vec3i p) {
                 if(box.region) {
                     for(int n=1;n<=thickness;++n) for(auto offset:{core::Vec3i{n,0,0},core::Vec3i{-n,0,0},core::Vec3i{0,n,0},core::Vec3i{0,-n,0},core::Vec3i{0,0,n},core::Vec3i{0,0,-n}})
@@ -408,12 +435,12 @@ void execute(Player& player, Feedback const& output, std::string_view name, std:
                     && p.z >= box.min.z + thickness && p.z <= box.max.z - thickness;
             };
         } else if (name == "center") {
-            patternText = raw;
+            patternText = args->join();
             auto center = selectionCenter(box);
             box = {center, center};
             filter = [](BlockSource&, core::Vec3i) { return true; };
         } else {
-            patternText = raw;
+            patternText = args->join();
             auto original = box;
             ++box.max.y;
             if(original.region) box.region=[original](core::Vec3i p) {return original.contains(p) || original.contains(p-core::Vec3i{0,1,0});};
@@ -428,29 +455,17 @@ void execute(Player& player, Feedback const& output, std::string_view name, std:
             };
         }
     } else {
-        size_t argument=1;
-        while(argument<tokens.size() && tokens[argument-1].ends_with(',')) ++argument;
-        if (tokens.size() <= argument) throw std::runtime_error(std::string(tr("advanced.shape_usage")));
-        patternText=raw.substr(0,tokens[argument].data()-raw.data());
+        size_t argument = 1;
+        while (argument < tokens.size() && (tokens[argument - 1].ends_with(',') || tokens[argument].starts_with(','))) ++argument;
+        if (tokens.size() <= argument) throw LocalizedError("advanced.shape_usage");
+        patternText = args->join(0, argument);
         auto extent = tokens[argument++];
-        bool sphere = name == "sphere" || name == "hsphere";
         bool cylinder = name == "cyl" || name == "hcyl";
         bool hollow = name.starts_with('h');
         int height = 1;
-        if (cylinder && argument < tokens.size() && !tokens[argument].starts_with('-')) {
-            height = integer(tokens[argument++], 1, 2048);
-        }
-        bool raised = false, atSelection = false;
-        for (; argument < tokens.size(); ++argument) {
-            auto flag = tokens[argument];
-            if (flag == "-c") atSelection = true;
-            else if (flag == "-r" && sphere) raised = true;
-            else if (flag == "-m") {
-                if (++argument == tokens.size()) throw std::runtime_error(std::string(tr("mask.empty")));
-                maskText = raw.substr(tokens[argument].data() - raw.data());
-                break;
-            } else throw std::runtime_error(std::string(tr("advanced.shape_usage")));
-        }
+        if (cylinder && argument < tokens.size()) height = integer(tokens[argument++], 1, 2048);
+        if (argument != tokens.size()) throw LocalizedError("advanced.shape_usage");
+        bool raised = args->has('r'), atSelection = args->has('c');
         auto feet = player.getFeetBlockPos();
         core::Vec3i center{feet.x, feet.y, feet.z};
         if (atSelection) {
@@ -467,7 +482,7 @@ void execute(Player& player, Feedback const& output, std::string_view name, std:
                 if (comma == std::string_view::npos) break;
                 values.remove_prefix(comma + 1);
             }
-            if (radii.size() > (sphere ? 3u : 2u)) throw std::runtime_error(std::string(tr("advanced.shape_usage")));
+            if (radii.size() > (sphere ? 3u : 2u)) throw LocalizedError("advanced.shape_usage");
             int rx = radii[0], ry = sphere && radii.size() > 1 ? radii[1] : radii[0];
             int rz = radii.size() > (sphere ? 2u : 1u) ? radii.back() : radii[0];
             int cy = raised ? ry : 0;
@@ -497,14 +512,14 @@ void execute(Player& player, Feedback const& output, std::string_view name, std:
         }
     }
     auto const& range = *player.getDimension().mHeightRange;
-    if (box.min.y < range.mMin || box.max.y >= range.mMax) throw std::runtime_error(std::string(tr("clipboard.out_of_height")));
-    if (box.volume() > config.limits.maxSelectionVolume) throw std::runtime_error(tr("selection.too_large", config.limits.maxSelectionVolume));
+    if (box.min.y < range.mMin || box.max.y >= range.mMax) throw LocalizedError("clipboard.out_of_height");
+    if (box.volume() > config.limits.maxSelectionVolume) throw UserError(tr("selection.too_large", config.limits.maxSelectionVolume));
     std::string error;
     auto pattern = edit::Pattern::parse(patternText, player, error);
-    if (!pattern) throw std::runtime_error(error);
+    if (!pattern) throw UserError(error);
     if (!maskText.empty()) {
         auto mask = edit::Mask::parse(maskText, player, error);
-        if (!mask) throw std::runtime_error(error);
+        if (!mask) throw UserError(error);
         neighbors=mask->needsNeighbors();
         filter = [shape = std::move(filter), mask = std::move(*mask)](BlockSource& region, core::Vec3i p) {
             return shape(region, p) && mask.test(region.getBlock({p.x, p.y, p.z}),region,p);
@@ -530,64 +545,106 @@ void registerSchematicCommands(ll::command::CommandHandle& handle, bool subcomma
     if (subcommand) (void)list.text("schem");
     list.text("list").optional("search").execute(
         [](CommandOrigin const& origin, CommandOutput& output, SchematicListArgs const& args) {
-            if (!getCommandPlayer(origin, output)) return;
+            if (!isConsole(origin) && !getCommandPlayer(origin, output)) return;
             try {
                 auto tokens = edit::splitTokens(args.search ? args.search->mText : std::string_view{});
                 output.success(schematic::list(tokens.empty() ? std::string_view{} : tokens.front()));
-            } catch (std::exception const& error) {
-                output.error(tr("advanced.failed", error.what()));
+            } catch (std::exception const&) {
+                output.error(currentErrorMessage());
             }
         }
     );
 
     for (std::string_view action : {"export", "place", "save", "load", "delete"}) {
-        auto file = handle.overload<SchematicFileArgs>();
-        if (subcommand) (void)file.text("schem");
-        file.text(action).required("fileAndOptions").execute(
-            [action](CommandOrigin const& origin, CommandOutput& output, SchematicFileArgs const& args) {
-                if (auto* player = getCommandPlayer(origin, output)) {
-                    try {
-                        runSchematicFile(*player, output, action, args.fileAndOptions.mText);
-                    } catch (std::exception const& error) {
-                        output.error(tr("advanced.failed", error.what()));
-                    }
+        auto run = [action](CommandOrigin const& origin, CommandOutput& output, std::string_view text) {
+            if (auto* player = getCommandPlayer(origin, output)) {
+                try {
+                    runSchematicFile(*player, output, action, text);
+                } catch (std::exception const&) {
+                    output.error(currentErrorMessage());
                 }
             }
-        );
+        };
+        subOverload<SchematicFileArgs>(handle, "schem", subcommand).text(action).required("file").optional("options")
+            .execute([run](CommandOrigin const& origin, CommandOutput& output, SchematicFileArgs const& args) {
+                if (args.file.find_first_not_of(" \t") == std::string::npos) {
+                    output.error(tr("schematic.invalid_name"));
+                    return;
+                }
+                std::string file = args.file;
+                if (file.find(' ') != std::string::npos && !file.starts_with('"')) file = '"' + file + '"';
+                if (args.options) file += " " + args.options->mText;
+                run(origin, output, file);
+            });
+        subOverload<AdvancedArgs>(handle, "schem", subcommand).text(action).required("arguments")
+            .execute([run](CommandOrigin const& origin, CommandOutput& output, AdvancedArgs const& args) {
+                run(origin, output, args.arguments->mText);
+            });
     }
+}
+
+void registerAdvancedAction(ll::command::CommandHandle& handle, std::string_view name, bool subcommand) {
+    using Origin = CommandOrigin const&;
+    using Output = CommandOutput&;
+    auto run = [name](Origin origin, Output output, std::string_view text, std::optional<std::string_view> mask = {}) {
+        if (auto* player = getCommandPlayer(origin, output)) executeAdvanced(*player, output, name, text, mask);
+    };
+    if (name != "count" && name != "distr") {
+        subOverload<MaskOptions>(handle, name, subcommand).text("-m").required("mask").optional("tail")
+            .execute([run](Origin origin, Output output, MaskOptions const& args) {
+                run(origin, output, args.tailText(), args.mask);
+            });
+    }
+    if (name == "move" || name == "stack") {
+        auto directed = [run](Origin origin, Output output, TransferArgs const& args) {
+            std::string text;
+            if (args.amount) text = std::to_string(*args.amount) + " ";
+            text += magic_enum::enum_name(args.direction);
+            if (args.flags) text += " " + args.flags->mText;
+            run(origin, output, text);
+        };
+        subOverload<TransferArgs>(handle, name, subcommand).required("direction").optional("flags").execute(directed);
+        subOverload<TransferArgs>(handle, name, subcommand).required("amount").required("direction").optional("flags").execute(directed);
+    } else if (name == "count") {
+        subOverload<MaskParams>(handle, name, subcommand).required("mask")
+            .execute([run](Origin origin, Output output, MaskParams const& args) { run(origin, output, args.mask); });
+    } else if (name != "distr") {
+        subOverload<BlockWithOptions>(handle, name, subcommand).required("block").optional("options")
+            .execute([run](Origin origin, Output output, BlockWithOptions const& args) {
+                run(origin, output, args.arguments());
+            });
+        if (name == "hollow") {
+            subOverload<HollowArgs>(handle, name, subcommand).required("thickness").required("block").optional("flags")
+                .execute([run](Origin origin, Output output, HollowArgs const& args) {
+                    auto text = std::to_string(args.thickness) + " " + args.block;
+                    if (args.flags) text += " " + args.flags->mText;
+                    run(origin, output, text);
+                });
+        }
+    }
+    // 保留原始文本入口，允许前置开关、复杂图案和带空格的掩码。
+    subOverload<AdvancedArgs>(handle, name, subcommand).optional("arguments")
+        .execute([run](Origin origin, Output output, AdvancedArgs const& args) {
+            run(origin, output, args.arguments ? std::string_view(args.arguments->mText) : std::string_view{});
+        });
 }
 
 void registerCommands(CommandRegistry& registry) {
     auto& registrar = ll::command::CommandRegistrar::getServerInstance();
-    auto& root = registrar.getOrCreateCommand("cx", std::string(tr("command.cx")), CommandPermissionLevel::GameDirectors);
-    auto run = [](AdvancedAction action, CommandOrigin const& origin, CommandOutput& output,
-                   ll::command::Optional<CommandRawText> const& arguments) {
-        if (auto* player = getCommandPlayer(origin, output)) {
-            auto raw = arguments ? std::string_view(arguments->mText) : std::string_view{};
-            executeAdvanced(*player, output, magic_enum::enum_name(action), raw);
-        }
-    };
-    root.overload<AdvancedSubcommand>().required("action").optional("arguments").execute(
-        [run](CommandOrigin const& origin, CommandOutput& output, AdvancedSubcommand const& args) {
-            run(args.action, origin, output, args.arguments);
-        }
-    );
-    registerSchematicCommands(root, true);
-
-    if (!config.command.shortCommands) return;
     auto description = std::string(tr("command.cx"));
-    if (!registry.findCommand("schem")) {
+    auto& root = registrar.getOrCreateCommand("cx", description, CommandPermissionLevel::GameDirectors);
+    refreshSchematicNames();
+    registerSchematicCommands(root, true);
+    if (shortCommandAvailable(registry, "schem")) {
         registerSchematicCommands(registrar.getOrCreateCommand("schem", description, CommandPermissionLevel::GameDirectors), false);
     }
     for (auto action : magic_enum::enum_values<AdvancedAction>()) {
-        auto name = std::string(magic_enum::enum_name(action));
-        if (registry.findCommand(name)) continue;
-        registrar.getOrCreateCommand(name, description, CommandPermissionLevel::GameDirectors)
-            .overload<AdvancedArgs>()
-            .optional("arguments")
-            .execute([run, action](CommandOrigin const& origin, CommandOutput& output, AdvancedArgs const& args) {
-                run(action, origin, output, args.arguments);
-            });
+        auto name = magic_enum::enum_name(action);
+        registerAdvancedAction(root, name, true);
+        if (shortCommandAvailable(registry, name)) {
+            auto& command = registrar.getOrCreateCommand(std::string(name), description, CommandPermissionLevel::GameDirectors);
+            registerAdvancedAction(command, name, false);
+        }
     }
 }
 } // namespace
@@ -597,17 +654,26 @@ bool executeSchematic(
 ) {
     try {
         return runSchematic(player, output, action, std::move(name), std::move(format), skipAir, entities, confirmed);
-    } catch (std::exception const& error) {
-        output.error(tr("advanced.failed", error.what()));
+    } catch (std::exception const&) {
+        output.error(currentErrorMessage());
         return false;
     }
 }
 
-void executeAdvanced(Player& player,Feedback const& output,std::string_view operation,std::string_view arguments) {
-    try {execute(player,output,operation,arguments);}
-    catch(std::exception const& error) {output.error(tr("advanced.failed",error.what()));}
+void executeAdvanced(
+    Player& player, Feedback const& output, std::string_view operation, std::string_view arguments,
+    std::optional<std::string_view> mask
+) {
+    try { execute(player, output, operation, arguments, mask); }
+    catch (std::exception const&) { output.error(currentErrorMessage()); }
 }
 void enableAdvancedCommands() {
+    // 取消保存只会停止等待，后台写入完成后仍要刷新文件名。
+    writeListener = ll::event::EventBus::getInstance().emplaceListener<ll::event::ServerLevelTickEvent>([](auto&) {
+        if (std::erase_if(backgroundWrites, [](auto const& write) {
+            return write.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+        })) refreshSchematicNames();
+    });
     listener = ll::event::EventBus::getInstance().emplaceListener<ll::event::ServerCommandRegisterEvent>(
         [](auto& event) { registerCommands(event.commandRegistry()); },
         ll::event::EventPriority::Low
@@ -617,6 +683,9 @@ void enableAdvancedCommands() {
 void disableAdvancedCommands() {
     if (listener) ll::event::EventBus::getInstance().removeListener(listener);
     listener.reset();
+    if (writeListener) ll::event::EventBus::getInstance().removeListener(writeListener);
+    writeListener.reset();
+    backgroundWrites.clear();
     schematicReader.reset();
 }
 } // namespace creatorx

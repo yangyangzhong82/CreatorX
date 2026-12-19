@@ -1,3 +1,4 @@
+#include "I18n/Errors.h"
 #include "schematic/Schematic.h"
 #include "storage/Nbt.h"
 #include "edit/Pattern.h"
@@ -21,7 +22,7 @@ std::optional<FileFormat> fromExtension(std::u8string extension) {
 
 FileFormat fileFormat(std::filesystem::path const& path) {
     auto format = fromExtension(path.extension().u8string());
-    if (!format) throw std::runtime_error("unsupported schematic extension");
+    if (!format) throw LocalizedError("schematic.extension");
     return *format;
 }
 
@@ -87,14 +88,14 @@ CompoundTag serialize(edit::Clipboard const& clipboard, bool nativeEntities) {
 
 std::shared_ptr<edit::Clipboard const> deserialize(CompoundTag const& root, size_t& skipped) {
     skipped = 0;
-    if (int(root["format_version"]) != 1) throw std::runtime_error("unsupported structure version");
+    if (int(root["format_version"]) != 1) throw LocalizedError("schematic.version");
     auto result = std::make_shared<edit::Clipboard>();
     result->size = storage::vector(root["size"]);
     auto size = result->size;
-    if (size.x <= 0 || size.y <= 0 || size.z <= 0) throw std::runtime_error("invalid structure size");
+    if (size.x <= 0 || size.y <= 0 || size.z <= 0) throw LocalizedError("schematic.invalid_size");
     core::CuboidSize dimensions{std::uint64_t(size.x), std::uint64_t(size.y), std::uint64_t(size.z)};
     if (!dimensions.fits(config.limits.maxSelectionVolume)) {
-        throw std::runtime_error(tr("schematic.size_limit", size.x, size.y, size.z, config.limits.maxSelectionVolume));
+        throw UserError(tr("schematic.size_limit", size.x, size.y, size.z, config.limits.maxSelectionVolume));
     }
     result->origin = root.contains("structure_world_origin") ? storage::vector(root["structure_world_origin"]) : core::Vec3i{};
     result->offset = root.contains("creatorx_offset") ? storage::vector(root["creatorx_offset"]) : core::Vec3i{};
@@ -104,7 +105,7 @@ std::shared_ptr<edit::Clipboard const> deserialize(CompoundTag const& root, size
         // 旧版 CreatorX 的实体包装已使用局部坐标；原版 Pos 是保存时的世界坐标。
         if (!entry.contains("nbt") || !entry.contains("pos")) {
             auto const& world = entry["Pos"].get<ListTag>();
-            if (world.size() != 3) throw std::runtime_error("invalid entity position in structure");
+            if (world.size() != 3) throw LocalizedError("schematic.entity_position");
             CompoundTag wrapped;
             wrapped["pos"] = storage::Nbt::array({
                 double(world[0]) - result->origin.x,
@@ -115,11 +116,11 @@ std::shared_ptr<edit::Clipboard const> deserialize(CompoundTag const& root, size
             entry = std::move(wrapped);
         }
         auto const& pos=entry["pos"].get<ListTag>();
-        if(pos.size()!=3 || !entry.contains("nbt")) throw std::runtime_error("invalid entity in structure");
+        if(pos.size()!=3 || !entry.contains("nbt")) throw LocalizedError("schematic.invalid_entity");
         for(size_t axis=0;axis<3;++axis) {
             double coordinate=double(pos[axis]);
             int extent=axis==0 ? size.x : axis==1 ? size.y : size.z;
-            if(!std::isfinite(coordinate) || coordinate<0 || coordinate>extent) throw std::runtime_error("entity lies outside structure");
+            if(!std::isfinite(coordinate) || coordinate<0 || coordinate>extent) throw LocalizedError("schematic.entity_outside");
         }
         result->actors.push_back(std::move(entry));
     }
@@ -130,13 +131,13 @@ std::shared_ptr<edit::Clipboard const> deserialize(CompoundTag const& root, size
         palette.push_back(block.as_ptr());
     }
     auto const& indices = structure["block_indices"].get<ListTag>();
-    if (indices.size() != 2) throw std::runtime_error("invalid structure layers");
+    if (indices.size() != 2) throw LocalizedError("schematic.layers");
     auto const& base = indices[0].get<ListTag>();
     auto const& extra = indices[1].get<ListTag>();
-    if (base.size() != result->volume() || extra.size() != result->volume()) throw std::runtime_error("invalid structure block count");
+    if (base.size() != result->volume() || extra.size() != result->volume()) throw LocalizedError("schematic.block_count");
     auto blockAt = [&](int index) -> Block const* {
         if (index == -1) return nullptr;
-        if (index < 0 || size_t(index) >= palette.size()) throw std::runtime_error("invalid structure palette index");
+        if (index < 0 || size_t(index) >= palette.size()) throw LocalizedError("schematic.palette_index");
         return palette[index];
     };
     size_t index = 0;
@@ -165,9 +166,9 @@ std::filesystem::path path(std::string name, std::string format) {
     if (name.empty() || name.back() == '.' || name.back() == ' '
         || name.find_first_of("/\\:\"<>|?*") != std::string::npos
         || std::ranges::any_of(name, [](unsigned char c) { return c < 32; })) {
-        throw std::runtime_error("invalid schematic name");
+        throw LocalizedError("schematic.invalid_name");
     }
-    if (!fromExtension(u8"." + std::u8string(format.begin(), format.end()))) throw std::runtime_error("unsupported schematic format");
+    if (!fromExtension(u8"." + std::u8string(format.begin(), format.end()))) throw LocalizedError("schematic.invalid_format");
     auto p = std::filesystem::path(std::u8string(name.begin(),name.end()));
     if (!fromExtension(p.extension().u8string())) p += "." + format;
     return storage::dataDir() / "schematics" / p;

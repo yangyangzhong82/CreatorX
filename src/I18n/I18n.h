@@ -7,6 +7,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 
 namespace creatorx {
@@ -20,6 +21,8 @@ public:
     void setLanguage(const std::string& lang);
 
     const std::string& getLanguage() const;
+
+    std::vector<std::string> helpTopics() const;
 
     std::string_view get(std::string_view key) const;
 

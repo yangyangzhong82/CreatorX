@@ -49,7 +49,7 @@
 | --- | --- | :---: | :---: |
 | 形状与地形笔刷 | `/cx brush sphere\|cyl\|smooth\|gravity\|clipboard` | ✅ | S |
 | 信息与替换工具 | `/cx tool info`、`/cx tool repl <pattern>` | ✅ | S |
-| 参数调节与解绑 | `/cx size`、`/cx mat`、`/cx mask`、`/cx range`、`/cx none` | ✅ | S |
+| 参数调节与解绑 | `/cx brush size`、`/cx mat`、`/cx mask`、`/cx range`、`/cx none` | ✅ | S |
 | 笔刷落点可视化与鼠标包 | 增强客户端显示落点目标并支持 `creatorx:brush_click` | ✅ | S/C |
 
 ## 5. 图案与掩码
@@ -67,7 +67,7 @@
 | --- | --- | :---: | :---: |
 | 多步撤销 / 重做 / 历史 | `undo`、`redo`（支持指定他人）、`history`、`clearhistory`、自动磁盘溢写与持久化 | ✅ | S |
 | 图形化表单菜单 | `/cx menu`（选区、填充、形状、替换、剪贴板、原理图、历史、设置、分类方块浏览器） | ✅ | S |
-| 大操作确认与进度条 | 超阈值弹窗确认、动作栏进度与 ETA、`/cx cancel` 安全中止 | ✅ | S |
+| 大操作确认与进度条 | 超阈值弹窗或 `/cx confirm` 确认、动作栏进度与 ETA、`/cx cancel` 安全中止 | ✅ | S |
 | 客户端快捷键与 HUD | `F6`–`F10` 可改键快捷键、`creatorx:status` 动作栏状态 HUD、远程本地坐标 | ✅ | C |
 | 分 tick 调度与安全保护 | 方块数/耗时双预算、并发上限、黑名单、热重载 `/cx reload` | ✅ | S |
 | 导航与实用命令 | `up`、`ascend`、`thru`、`jumpto`、`drain`、`butcher` 等 | ⏳ | S |

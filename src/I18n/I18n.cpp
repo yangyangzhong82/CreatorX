@@ -1,5 +1,6 @@
 #include "I18n.h"
 #include "mod/Global.h"
+#include <algorithm>
 #include <filesystem>
 #include <fmt/std.h>
 #include <fstream>
@@ -68,6 +69,17 @@ void I18n::setLanguage(const std::string& lang) {
 }
 
 const std::string& I18n::getLanguage() const { return mCurrentLang; }
+
+std::vector<std::string> I18n::helpTopics() const {
+    std::vector<std::string> result;
+    if (auto it = mTranslations.find(mDefaultLang); it != mTranslations.end()) {
+        for (auto const& [key, value] : it->second) {
+            if (key.starts_with("help.") && key != "help.unknown") result.push_back(key.substr(5));
+        }
+    }
+    std::ranges::sort(result);
+    return result;
+}
 
 std::string_view I18n::get(std::string_view key) const {
 

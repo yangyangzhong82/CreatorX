@@ -1,3 +1,4 @@
+#include "I18n/Errors.h"
 #include "session/PlayerSession.h"
 
 #include "exec/JobScheduler.h"
@@ -132,9 +133,10 @@ PlayerSession& getSession(mce::UUID const& uuid) {
                     it->second.clipboard = schematic::deserialize(tag["clipboard"].get<CompoundTag>(), skipped);
                     if (skipped) it->second.clipboardNotice = tr("schematic.unknown_blocks", skipped);
                 }
-            } catch (std::exception const& error) {
-                logger.error(tr("storage.failed", error.what()));
-                it->second.clipboardNotice = tr("clipboard.restore_failed", error.what());
+            } catch (std::exception const&) {
+                auto reason = currentErrorMessage();
+                logger.error(tr("storage.failed", reason));
+                it->second.clipboardNotice = tr("clipboard.restore_failed", reason);
             }
         }
     }

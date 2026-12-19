@@ -1,3 +1,4 @@
+#include "I18n/Errors.h"
 #include "edit/ChangeSet.h"
 #include "edit/Biome.h"
 
@@ -119,7 +120,7 @@ ChangeSet ChangeSet::deserialize(CompoundTag const& tag) {
     result.created = tag["created"].get<std::int64_t>();
     for (auto const& item : tag["palette"].get<ListTag>()) {
         auto block = Block::tryGetFromRegistry(item.get<CompoundTag>());
-        if (!block) throw std::runtime_error("unknown block in history");
+        if (!block) throw LocalizedError("history.unknown_block");
         result.mPool->indices.emplace(block.as_ptr(), std::uint32_t(result.mPool->blocks.size()));
         result.mPool->blocks.push_back(block.as_ptr());
     }
@@ -127,7 +128,7 @@ ChangeSet ChangeSet::deserialize(CompoundTag const& tag) {
         result.mPool->entities.push_back(std::make_unique<CompoundTag>(entity.get<CompoundTag>()));
     }
     auto const& entries=tag["entries"].get<IntArrayTag>();
-    if(entries.size()%9) throw std::runtime_error("invalid history entry");
+    if(entries.size()%9) throw LocalizedError("history.invalid_entry");
     for(size_t i=0;i<entries.size();i+=9) {
         auto e=entries.data()+i;
         Entry entry{{e[0],e[1],e[2]}, std::uint32_t(e[3]),std::uint32_t(e[4]),std::uint32_t(e[5]),std::uint32_t(e[6]),e[7],e[8]};
@@ -136,7 +137,7 @@ ChangeSet ChangeSet::deserialize(CompoundTag const& tag) {
         if (entry.oldBlock >= blocks || entry.oldExtra >= blocks || entry.newBlock >= blocks || entry.newExtra >= blocks
             || entry.oldEntity < -1 || entry.newEntity < -1
             || (entry.oldEntity >= 0 && size_t(entry.oldEntity) >= entities)
-            || (entry.newEntity >= 0 && size_t(entry.newEntity) >= entities)) throw std::runtime_error("invalid history palette index");
+            || (entry.newEntity >= 0 && size_t(entry.newEntity) >= entities)) throw LocalizedError("history.palette_index");
         result.mEntries.push_back(entry);
     }
     if(tag.contains("actors")) for(auto const& value:tag["actors"].get<ListTag>()) {
@@ -198,7 +199,7 @@ CompoundTag ChangeSet::reference() {
 ChangeSet ChangeSet::fromReference(CompoundTag const& tag) {
     ChangeSet result{int(tag["dimension"])};
     std::string file{std::string_view(tag["file"])};
-    if(std::filesystem::path(file).filename()!=file) throw std::runtime_error("invalid history file");
+    if(std::filesystem::path(file).filename()!=file) throw LocalizedError("history.invalid_file");
     result.mDiskPath=storage::dataDir()/"history-cache"/file;
     result.mStoredSize=tag["size"].get<size_t>();
     result.label=std::string(std::string_view(tag["label"]));
@@ -277,7 +278,7 @@ void ChangeSet::apply(BlockSource& region, size_t index, bool undo) {
     if (isBiome(index)) {
         auto const& entry = mBiomes[index-mEntries.size()-mActors.size()];
         auto biome = findBiome(region.getLevel(), undo ? entry.oldBiome : entry.newBiome);
-        if (!biome) throw std::runtime_error("unknown biome in history");
+        if (!biome) throw LocalizedError("history.unknown_biome");
         writeBiome(region, entry.pos, *biome);
         return;
     }
@@ -290,7 +291,7 @@ void ChangeSet::apply(BlockSource& region, size_t index, bool undo) {
             auto tag=*actor.tag;
             tag.erase("UniqueID");
             auto spawned=region.spawnActor(tag);
-            if(!spawned) throw std::runtime_error("could not restore entity");
+            if(!spawned) throw LocalizedError("history.entity_restore");
             actor.id=spawned->getOrCreateUniqueID().rawID;
         }
         return;
@@ -449,7 +450,7 @@ std::vector<std::shared_future<void>> History::pendingWrites() const {
 }
 
 void History::deserialize(CompoundTag const& tag) {
-    if (int(tag["version"]) != 1) throw std::runtime_error("unsupported history version");
+    if (int(tag["version"]) != 1) throw LocalizedError("history.version");
     std::deque<ChangeSet> undo, redo;
     for (auto const& changes : tag["undo"].get<ListTag>()) undo.push_back(ChangeSet::fromReference(changes.get<CompoundTag>()));
     for (auto const& changes : tag["redo"].get<ListTag>()) redo.push_back(ChangeSet::fromReference(changes.get<CompoundTag>()));
