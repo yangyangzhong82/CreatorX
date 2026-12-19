@@ -10,6 +10,8 @@ struct PastePlacement {
     bool select;
     bool entities;
     std::optional<edit::Mask> mask;
+    core::Vec3i initialMin{};
+    int quarterTurns{};
 };
 
 void showPastePreview(Player& player, PastePlacement placement);

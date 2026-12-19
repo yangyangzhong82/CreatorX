@@ -113,13 +113,18 @@ struct SchematicPlacement {
     bool entities;
 };
 
+std::string schematicFilename(std::filesystem::path const& path) {
+    auto name = path.filename().u8string();
+    return {name.begin(), name.end()};
+}
+
 class SchematicJob final : public exec::Job {
 public:
-    SchematicJob(mce::UUID owner, std::future<SchematicSource> read, std::optional<SchematicPlacement> placement)
-    : mOwner(owner), mRead(std::move(read)), mPlacement(placement) {}
+    SchematicJob(mce::UUID owner, std::string filename, std::future<SchematicSource> read, std::optional<SchematicPlacement> placement)
+    : mOwner(owner), mFilename(std::move(filename)), mRead(std::move(read)), mPlacement(placement) {}
 
-    SchematicJob(mce::UUID owner, std::shared_future<void> write, std::shared_ptr<schematic::JavaWarnings> warnings)
-    : mOwner(owner), mWrite(std::move(write)), mWriteWarnings(std::move(warnings)) {}
+    SchematicJob(mce::UUID owner, std::string filename, std::shared_future<void> write, std::shared_ptr<schematic::JavaWarnings> warnings)
+    : mOwner(owner), mFilename(std::move(filename)), mWrite(std::move(write)), mWriteWarnings(std::move(warnings)) {}
 
     std::uint64_t total() const override { return mImport ? mImport->total() : 1; }
     std::uint64_t progress() const override { return mImport ? mImport->progress() : 0; }
@@ -182,15 +187,17 @@ public:
                 player->sendMessage(tr("schematic.dimension_changed"));
                 return;
             }
-            placeStructure(*player, Feedback(*player), std::move(mClipboard), mPlacement->min,
-                           mPlacement->skipAir, mPlacement->entities);
-            return;
+            if (!placeStructure(*player, Feedback(*player), std::move(mClipboard), mPlacement->min,
+                                mPlacement->skipAir, mPlacement->entities)) return;
+        } else {
+            player->sendMessage(tr("schematic.done"));
         }
-        player->sendMessage(tr("schematic.done"));
+        rememberRecent(getSession(*player).menu.recentSchematics, mFilename);
     }
 
 private:
     mce::UUID mOwner;
+    std::string mFilename;
     std::future<SchematicSource> mRead;
     std::optional<SchematicPlacement> mPlacement;
     std::shared_future<void> mWrite;
@@ -209,7 +216,7 @@ std::unique_ptr<exec::Job> saveSchematic(
         if (warnings) return schematic::writeJavaStructure(*clipboard, format == FileFormat::litematic, *warnings);
         return schematic::serialize(*clipboard, format == FileFormat::mcstructure).toBinaryNbt();
     }, {}, overwrite);
-    return std::make_unique<SchematicJob>(owner, std::move(write), std::move(warnings));
+    return std::make_unique<SchematicJob>(owner, schematicFilename(path), std::move(write), std::move(warnings));
 }
 
 std::future<SchematicSource> readSchematic(std::filesystem::path const& path, FileFormat format) {
@@ -299,10 +306,14 @@ bool runSchematic(
         } else {
             getSession(player);
         }
-        job = std::make_unique<SchematicJob>(owner, readSchematic(path, format), placement);
+        job = std::make_unique<SchematicJob>(owner, schematicFilename(path), readSchematic(path, format), placement);
     } else if (action == "delete") {
         storage::waitForWrite(path);
         if (!std::filesystem::remove(path)) throw LocalizedError("schematic.missing");
+        auto& menu = getSession(player).menu;
+        auto filename = schematicFilename(path);
+        std::erase(menu.recentSchematics, filename);
+        std::erase(menu.favoriteSchematics, filename);
         refreshSchematicNames();
         output.success(tr("schematic.done"));
         return true;

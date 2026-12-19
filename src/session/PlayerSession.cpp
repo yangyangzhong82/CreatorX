@@ -24,6 +24,43 @@ std::unordered_map<mce::UUID, PlayerSession> sessions;
 ll::event::ListenerPtr                       disconnectListener;
 ll::event::ListenerPtr                       spillListener;
 
+void loadMenu(MenuPreferences& menu, CompoundTag const& tag) {
+    menu.fillShape = std::clamp(int(tag["shape"]), 0, 2);
+    menu.fillPattern = std::string(std::string_view(tag["pattern"]));
+    menu.instantFill = bool(tag["instant"]);
+    menu.paste.skipAir = bool(tag["skip_air"]);
+    menu.paste.original = bool(tag["original"]);
+    menu.paste.select = bool(tag["select"]);
+    menu.paste.preview = bool(tag["preview"]);
+    menu.paste.entities = bool(tag["entities"]);
+    auto mask = std::string_view(tag["mask"]);
+    if (!mask.empty()) menu.paste.mask = mask;
+    menu.placeSkipAir = bool(tag["place_skip_air"]);
+    menu.placeEntities = bool(tag["place_entities"]);
+    menu.transform.flip = bool(tag["flip"]);
+    menu.transform.axis = std::clamp(int(tag["axis"]), 0, 3);
+    menu.transform.y = std::string_view(tag["y"]);
+    menu.transform.x = std::string_view(tag["x"]);
+    menu.transform.z = std::string_view(tag["z"]);
+    for (auto const& value : tag["recent"].get<ListTag>()) menu.recentSchematics.emplace_back(std::string_view(value));
+    for (auto const& value : tag["favorites"].get<ListTag>()) menu.favoriteSchematics.emplace_back(std::string_view(value));
+}
+
+storage::Nbt saveMenu(MenuPreferences const& menu) {
+    auto recent = storage::Nbt::array(), favorites = storage::Nbt::array();
+    for (auto const& name : menu.recentSchematics) recent.push_back(name);
+    for (auto const& name : menu.favoriteSchematics) favorites.push_back(name);
+    return storage::Nbt::object({
+        {"shape", int(menu.fillShape)}, {"pattern", menu.fillPattern}, {"instant", menu.instantFill},
+        {"skip_air", menu.paste.skipAir}, {"original", menu.paste.original}, {"select", menu.paste.select},
+        {"preview", menu.paste.preview}, {"entities", menu.paste.entities}, {"mask", menu.paste.mask.value_or("")},
+        {"place_skip_air", menu.placeSkipAir}, {"place_entities", menu.placeEntities},
+        {"flip", menu.transform.flip}, {"axis", int(menu.transform.axis)},
+        {"y", menu.transform.y}, {"x", menu.transform.x}, {"z", menu.transform.z},
+        {"recent", std::move(recent)}, {"favorites", std::move(favorites)}
+    });
+}
+
 } // namespace
 
 void rememberRecent(std::deque<std::string>& list, std::string_view text) {
@@ -100,6 +137,7 @@ PlayerSession& getSession(mce::UUID const& uuid) {
                 }
                 for (auto const& value : tag["patterns"].get<ListTag>()) it->second.recentPatterns.emplace_back(std::string_view(value));
                 for (auto const& value : tag["masks"].get<ListTag>()) it->second.recentMasks.emplace_back(std::string_view(value));
+                if (tag.contains("menu")) loadMenu(it->second.menu, tag["menu"].get<CompoundTag>());
                 if (tag.contains("brush_bindings")) {
                     for (auto const& value : tag["brush_bindings"].get<ListTag>()) {
                         auto const& entry = value.get<CompoundTag>();
@@ -161,6 +199,7 @@ void saveSession(mce::UUID const& uuid) {
     try {
         CompoundTag tag;
         tag["history"] = session->history.serialize();
+        tag["menu"] = saveMenu(session->menu);
         tag["wand"] = session->wandEnabled;
         tag["global_mask"] = session->globalMaskText;
         tag["remote_wand"] = session->remoteWand;

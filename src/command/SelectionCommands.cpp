@@ -71,8 +71,8 @@ struct AmountParams {
 
 namespace {
 
-constexpr std::array<std::string_view, 15> commandNames{
-    "sel", "chunk", "pos1", "pos2", "hpos1", "hpos2", "size", "desel", "wand", "togglewand", "expand", "contract", "shift", "outset", "inset"
+constexpr std::array<std::string_view, 16> commandNames{
+    "sel", "chunk", "pos1", "pos2", "hpos1", "hpos2", "size", "desel", "wand", "togglewand", "toggleoutline", "expand", "contract", "shift", "outset", "inset"
 };
 constexpr auto         wandTag = "creatorx:selection_wand";
 ll::event::ListenerPtr registerListener;
@@ -222,18 +222,7 @@ void registerSelectionCommand(ll::command::CommandHandle& handle, std::string_vi
         if (subcommand) (void)overload.text(name);
         overload.required("type").execute([](CommandOrigin const& origin, CommandOutput& output, SelectionTypeParams const& args) {
             if (auto* player = getCommandPlayer(origin, output)) {
-                auto& session = getSession(*player);
-                if (session.cuboid.type == args.type) {
-                    output.success(tr("selection.mode_unchanged", magic_enum::enum_name(args.type)));
-                    return;
-                }
-                bool hadSelection = session.cuboid.first || session.cuboid.second || !session.cuboid.points.empty();
-                clearSelectionOutline(*player);
-                session.cuboid = {};
-                session.cuboid.type = args.type;
-                session.dimension = player->getDimensionId();
-                if (hadSelection) output.success(tr("selection.mode_cleared"));
-                output.success(tr("selection.mode", magic_enum::enum_name(args.type)));
+                setSelectionType(*player, output, args.type);
             }
         });
         return;
@@ -334,6 +323,8 @@ void registerSelectionCommand(ll::command::CommandHandle& handle, std::string_vi
             giveWand(*player, output);
         } else if (name == "togglewand") {
             toggleWand(*player, output);
+        } else if (name == "toggleoutline") {
+            toggleOutline(*player, output);
         } else {
             setLookCorner(*player, name == "hpos1", output);
         }
@@ -570,6 +561,21 @@ bool insetSelection(Player& player, Feedback const& output, int amount) {
         return false;
     }
     return commitResize(player, output, *selection, candidate);
+}
+
+void setSelectionType(Player& player, Feedback const& output, core::SelectionType type) {
+    auto& session = getSession(player);
+    if (session.cuboid.type == type) {
+        output.success(tr("selection.mode_unchanged", magic_enum::enum_name(type)));
+        return;
+    }
+    bool hadSelection = session.cuboid.first || session.cuboid.second || !session.cuboid.points.empty();
+    clearSelectionOutline(player);
+    session.cuboid = {};
+    session.cuboid.type = type;
+    session.dimension = player.getDimensionId();
+    if (hadSelection) output.success(tr("selection.mode_cleared"));
+    output.success(tr("selection.mode", magic_enum::enum_name(type)));
 }
 
 void clearSelection(Player& player, Feedback const& output) {

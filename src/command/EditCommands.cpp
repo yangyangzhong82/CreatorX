@@ -374,16 +374,7 @@ void registerEditCommand(ll::command::CommandHandle& handle, std::string_view na
             .execute([](Origin origin, Output output, BiomeParams const& args) {
                 auto* player = getCommandPlayer(origin, output);
                 if (!player) return;
-                auto* selection = completeSelection(*player, output);
-                if (!selection) return;
-                std::string biome = args.biome;
-                if (!edit::findBiome(player->getLevel(), biome)) {
-                    output.error(tr("biome.unknown", biome));
-                    return;
-                }
-                auto box = *selection->box();
-                auto job = edit::makeBiomeEdit(player->getUuid(), player->getDimensionId(), box, std::move(biome));
-                startJob(*player, output, std::move(job), box.volume());
+                setSelectionBiome(*player, output, args.biome);
             });
         return;
     }
@@ -393,23 +384,7 @@ void registerEditCommand(ll::command::CommandHandle& handle, std::string_view na
             auto* player = getCommandPlayer(origin, output);
             if (!player) return;
             if (name == "gmask") {
-                auto& session = getSession(*player);
-                if (text.find_first_not_of(" \t") == std::string_view::npos || text == "off") {
-                    session.globalMask.reset();
-                    session.globalMaskText.clear();
-                    output.success(tr("mask.global_cleared"));
-                } else {
-                    std::string error;
-                    auto mask = edit::Mask::parse(text, *player, error);
-                    if (!mask) {
-                        output.error(error);
-                        return;
-                    }
-                    session.globalMask = std::move(mask);
-                    session.globalMaskText = text;
-                    output.success(tr("mask.global_set", text));
-                }
-                saveSession(player->getUuid());
+                setGlobalMask(*player, output, text);
             } else if (name == "replace") {
                 replaceBlocks(*player, output, text);
             } else {
@@ -589,6 +564,39 @@ bool reloadConfiguration(Feedback const& output) {
     return true;
 }
 
+bool setSelectionBiome(Player& player, Feedback const& output, std::string biome) {
+    auto* selection = completeSelection(player, output);
+    if (!selection) return false;
+    if (!edit::findBiome(player.getLevel(), biome)) {
+        output.error(tr("biome.unknown", biome));
+        return false;
+    }
+    auto box = *selection->box();
+    auto job = edit::makeBiomeEdit(player.getUuid(), player.getDimensionId(), box, std::move(biome));
+    return startJob(player, output, std::move(job), box.volume());
+}
+
+bool setGlobalMask(Player& player, Feedback const& output, std::string_view text) {
+    auto& session = getSession(player);
+    if (text.find_first_not_of(" \t") == std::string_view::npos || text == "off") {
+        session.globalMask.reset();
+        session.globalMaskText.clear();
+        output.success(tr("mask.global_cleared"));
+    } else {
+        std::string error;
+        auto mask = edit::Mask::parse(text, player, error);
+        if (!mask) {
+            output.error(error);
+            return false;
+        }
+        session.globalMask = std::move(mask);
+        session.globalMaskText = text;
+        output.success(tr("mask.global_set", text));
+    }
+    saveSession(player.getUuid());
+    return true;
+}
+
 bool regionEdit(
     Player&                         player,
     Feedback const&                 output,
@@ -752,6 +760,7 @@ bool pasteClipboard(Player& player, Feedback const& output, PasteOptions options
         return false;
     }
     if (pendingEdits.erase(player.getUuid())) output.success(tr("job.confirm_declined"));
+    placement.initialMin = placement.min;
     showPastePreview(player, std::move(placement));
     output.success(tr("preview.ready", config.visual.previewSeconds));
     return true;
@@ -767,7 +776,9 @@ bool confirmPastePreview(Player& player, Feedback const& output) {
     return box && submitPaste(player, output, *placement, *box, true);
 }
 
-bool adjustPastePreview(Player& player, Feedback const& output, core::Vec3i offset, int rotation) {
+bool adjustPastePreview(
+    Player& player, Feedback const& output, core::Vec3i offset, int rotation, PreviewReference reference
+) {
     auto current = getPastePreview(player);
     if (!current) {
         output.error(tr("preview.none"));
@@ -778,13 +789,17 @@ bool adjustPastePreview(Player& player, Feedback const& output, core::Vec3i offs
         return false;
     }
     auto placement = *current;
+    auto base = reference == PreviewReference::initial ? placement.initialMin : placement.min;
+    auto turns = rotation / 90 % 4;
+    if (reference == PreviewReference::initial) turns -= placement.quarterTurns;
+    placement.quarterTurns = (placement.quarterTurns + turns + 4) % 4;
     try {
-        placement.clipboard = edit::rotateClipboard(placement.clipboard, rotation / 90);
+        if (turns) placement.clipboard = edit::rotateClipboard(placement.clipboard, turns);
     } catch (std::exception const&) {
         output.error(currentErrorMessage());
         return false;
     }
-    auto box = placementBox(player, output, placement.min, offset, placement.clipboard->size);
+    auto box = placementBox(player, output, base, offset, placement.clipboard->size);
     if (!box) return false;
     placement.min = box->min;
     showPastePreview(player, std::move(placement));

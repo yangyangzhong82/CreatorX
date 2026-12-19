@@ -3,6 +3,7 @@
 #include "core/region/CuboidSelection.h"
 #include "edit/ChangeSet.h"
 #include "edit/Clipboard.h"
+#include "edit/PasteOptions.h"
 #include "input/BrushTools.h"
 
 #include "mc/platform/UUID.h"
@@ -29,7 +30,32 @@ struct WandClick {
     std::chrono::steady_clock::time_point time;
 };
 
+struct TransformOptions {
+    bool flip{};
+    size_t axis{};
+    std::string y = "90", x = "0", z = "0";
+};
+
+struct PreviewAdjustment {
+    core::Vec3i offset{};
+    int rotation{};
+};
+
+struct MenuPreferences {
+    size_t fillShape{};
+    std::string fillPattern;
+    bool instantFill{};
+    PasteOptions paste{true, false, true, true, false, {}};
+    bool placeSkipAir = true;
+    bool placeEntities{};
+    TransformOptions transform;
+    std::optional<PreviewAdjustment> lastAdjustment;
+    std::deque<std::string> recentSchematics;
+    std::deque<std::string> favoriteSchematics;
+};
+
 struct PlayerSession {
+    MenuPreferences menu;
     std::string world;
     int                                    dimension{};
     core::CuboidSelection                  cuboid;

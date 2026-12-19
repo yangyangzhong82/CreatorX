@@ -1,4 +1,5 @@
 #include "ui/BlockBrowser.h"
+#include "ui/EditForm.h"
 
 #include "edit/Pattern.h"
 #include "mod/Global.h"
@@ -20,6 +21,7 @@
 #include <cmath>
 #include <memory>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace creatorx::ui {
@@ -414,39 +416,28 @@ struct LiveBrowser {
     }
 };
 
-struct FillRow {
-    ll::ui::ObservableString  label{std::string{}};
-    ll::ui::ObservableString  tooltip{std::string{}};
-    ll::ui::ObservableBoolean visible{false};
-};
-
-Player* findPlayer(mce::UUID const& uuid);
-
-struct FillDdui {
+struct BlockSearch {
     static constexpr size_t pageSize = 12;
-
-    mce::UUID                 uuid;
-    State                     catalog;
-    FillSubmitted             submitted;
-    ll::ui::CustomForm        form;
-    ll::ui::ObservableNumber shape;
+    State catalog;
+    ll::ui::ObservableBoolean visible;
     ll::ui::ObservableString  query{std::string{}, {.clientWritable = true}};
-    ll::ui::ObservableString  pattern{std::string{}, {.clientWritable = true}};
     ll::ui::ObservableString  summary{std::string{}};
     ll::ui::ObservableBoolean previousDisabled{true};
     ll::ui::ObservableBoolean nextDisabled{true};
-    std::array<FillRow, pageSize> rows;
+    std::array<BlockRow, pageSize> rows;
+    std::vector<Entry const*> ordered;
     std::vector<Entry const*> matches;
     size_t page{};
-    bool finished{};
 
-    FillDdui(Player& player, State state, size_t initialShape, std::string initialPattern, FillSubmitted action)
-    : uuid(player.getUuid()),
-      catalog(std::move(state)),
-      submitted(std::move(action)),
-      form(player, text("menu.fill_title")),
-      shape(double(std::min<size_t>(initialShape, 2)), {.clientWritable = true}),
-      pattern(std::move(initialPattern), {.clientWritable = true}) {}
+    BlockSearch(State state, ll::ui::ObservableBoolean visible) : catalog(std::move(state)), visible(visible) {
+        std::unordered_set<std::string_view> seen;
+        ordered.reserve(catalog->all.size());
+        for (auto* group : {&catalog->recent, &catalog->common, &catalog->all}) {
+            for (auto const& entry : *group) {
+                if (seen.insert(entry.id).second) ordered.push_back(&entry);
+            }
+        }
+    }
 
     void updatePage() {
         auto pages = std::max<size_t>(1, (matches.size() + pageSize - 1) / pageSize);
@@ -457,7 +448,7 @@ struct FillDdui {
         for (size_t i = 0; i < rows.size(); ++i) {
             auto index = page * pageSize + i;
             auto& row = rows[i];
-            if (index >= matches.size()) {
+            if (!visible.getData() || index >= matches.size()) {
                 row.visible.setData(false);
                 continue;
             }
@@ -471,13 +462,15 @@ struct FillDdui {
     void filter() {
         auto search = lower(query.getData());
         auto tokens = edit::splitTokens(search);
-        matches.clear();
-        for (auto const& entry : catalog->all) {
-            auto searchable = lower(entry.name + " " + entry.id);
-            if (std::ranges::all_of(tokens, [&searchable](auto token) { return searchable.find(token) != std::string::npos; }))
-                matches.push_back(&entry);
-        }
-        if (!tokens.empty()) {
+        if (tokens.empty()) {
+            matches = ordered;
+        } else {
+            matches.clear();
+            for (auto* entry : ordered) {
+                auto searchable = lower(entry->name + " " + entry->id);
+                if (std::ranges::all_of(tokens, [&searchable](auto token) { return searchable.find(token) != std::string::npos; }))
+                    matches.push_back(entry);
+            }
             auto rank = [&search](Entry const* entry) {
                 auto name = lower(entry->name);
                 auto id = shortName(entry->id);
@@ -489,28 +482,10 @@ struct FillDdui {
         page = 0;
         updatePage();
     }
-
-    void closeAndSubmit() {
-        if (finished) return;
-        finished = true;
-        auto selectedShape = shape.getData();
-        auto selectedPattern = pattern.getData();
-        auto action = submitted;
-        auto playerId = uuid;
-        (void)form.close();
-        ll::thread::ServerThreadExecutor::getDefault().execute(
-            [playerId, selectedShape, selectedPattern = std::move(selectedPattern), action = std::move(action)]() mutable {
-                if (auto* player = findPlayer(playerId)) {
-                    auto value = std::isfinite(selectedShape) ? size_t(std::clamp(selectedShape, 0.0, 2.0)) : 0;
-                    action(*player, value, std::move(selectedPattern));
-                }
-            }
-        );
-    }
 };
 
 std::unordered_map<mce::UUID, std::shared_ptr<LiveBrowser>> liveBrowsers;
-std::unordered_map<mce::UUID, std::shared_ptr<FillDdui>> liveFillForms;
+std::unordered_map<mce::UUID, std::shared_ptr<EditForm>> liveEditForms;
 
 Player* findPlayer(mce::UUID const& uuid) {
     auto level = ll::service::getLevel();
@@ -545,7 +520,7 @@ void openLiveBrowser(Player& player, State catalog) {
     items.push_back({text("menu.blocks_all"), double(categories.size() + 2), {}});
     state->form.closeButton()
         .dropdown(text("menu.blocks_filter"), state->category, std::move(items))
-        .textField(text("menu.blocks_live_search"), state->query, {.description = text("menu.fill_search_hint")})
+        .textField(text("menu.blocks_live_search"), state->query, {.description = text("menu.blocks_live_hint")})
         .label(state->summary)
         .button(
             text("menu.block_previous"),
@@ -619,12 +594,8 @@ void openLiveBrowser(Player& player, State catalog) {
     });
 }
 
-
-} // namespace
-
-void openBlockBrowser(Player& player, BlockPicked picked) {
-    auto browser    = std::make_shared<Browser>();
-    browser->picked = std::move(picked);
+std::shared_ptr<Browser> buildCatalog(Player& player) {
+    auto browser = std::make_shared<Browser>();
     auto& i18n      = ::getI18n();
     auto  locale    = i18n.getLocaleFor(config.language);
     for (auto const& id : edit::registeredBlockIds()) {
@@ -655,102 +626,144 @@ void openBlockBrowser(Player& player, BlockPicked picked) {
         auto it = std::ranges::find(browser->all, id, &Entry::id);
         if (it != browser->all.end()) browser->recent.push_back(*it);
     }
+    return browser;
+}
+} // namespace
+
+void openBlockBrowser(Player& player, BlockPicked picked) {
+    auto browser = buildCatalog(player);
+    browser->picked = std::move(picked);
     openLiveBrowser(player, std::move(browser));
 }
 
-void openFillDdui(Player& player, size_t shape, std::string pattern, std::string error, FillSubmitted submitted) {
-    auto browser = std::make_shared<Browser>();
-    auto& i18n = ::getI18n();
-    auto locale = i18n.getLocaleFor(config.language);
-    for (auto const& id : edit::registeredBlockIds()) {
-        auto block = Block::tryGetFromRegistry(HashedString(id));
-        if (!block || edit::isDisallowed(*block)) continue;
-        auto name = localizedBlockName(*block, id, i18n, locale);
-        std::string icon;
-        auto common = std::ranges::find_if(commonBlocks, [&id](auto const& entry) {
-            return id == "minecraft:" + std::string(entry.id);
-        });
-        if (common != commonBlocks.end()) {
-            name = text("menu.block_name." + std::string(common->id));
-            if (*common->texture) icon = "textures/blocks/" + std::string(common->texture);
-        } else {
-            auto category = std::ranges::find_if(categories, [&id](auto const& entry) { return matchesCategory(id, entry); });
-            if (category != categories.end()) icon = category->icon;
-        }
-        browser->all.push_back({id, std::move(name), std::move(icon)});
-    }
-    for (auto const& common : commonBlocks) {
-        auto it = std::ranges::find(browser->all, "minecraft:" + std::string(common.id), &Entry::id);
-        if (it != browser->all.end()) browser->common.push_back(*it);
-    }
-    for (auto const& entry : getSession(player).recentPatterns) {
-        auto id = entry.find(':') == std::string::npos ? "minecraft:" + entry : entry;
-        auto it = std::ranges::find(browser->all, id, &Entry::id);
-        if (it != browser->all.end()) browser->recent.push_back(*it);
-    }
+EditForm::EditForm(Player& player, std::string title) : uuid(player.getUuid()), form(player, std::move(title)) {
+    form.closeButton();
+}
 
-    auto state = std::make_shared<FillDdui>(player, std::move(browser), shape, std::move(pattern), std::move(submitted));
-    auto weak = std::weak_ptr{state};
-    std::vector<ll::ui::DropdownItemData> shapeItems{
-        {text("menu.shape_all"), 0.0, {}},
-        {text("menu.shape_walls"), 1.0, {}},
-        {text("menu.shape_faces"), 2.0, {}}
-    };
-    state->form.closeButton();
-    if (!error.empty()) state->form.label("§c" + error + "§r");
-    state->form.label(text("menu.pattern_hint"));
-    state->form.dropdown(text("menu.shape"), state->shape, std::move(shapeItems))
-        .textField(text("menu.blocks_live_search"), state->query, {.description = text("menu.blocks_live_hint")})
-        .textField(text("menu.pattern_input"), state->pattern, {.description = text("menu.pattern_placeholder")})
-        .label(state->summary)
-        .button(text("menu.block_previous"), [weak] {
-            if (auto current = weak.lock(); current && !current->finished && current->page > 0) {
-                --current->page;
-                current->updatePage();
+void EditForm::blockSearch(
+    Player& player, std::function<void(std::string const&)> picked, ll::ui::ObservableBoolean visible
+) {
+    auto search = std::make_shared<BlockSearch>(buildCatalog(player), visible);
+    form.textField(text("menu.blocks_live_search"), search->query,
+                   {.description = text("menu.fill_search_hint"), .visible = visible})
+        .label(search->summary, {.visible = visible})
+        .button(text("menu.block_previous"), [search] {
+            if (search->page > 0) {
+                --search->page;
+                search->updatePage();
             }
-        }, {.disabled = state->previousDisabled})
-        .button(text("menu.block_next"), [weak] {
-            if (auto current = weak.lock(); current && !current->finished
-                && (current->page + 1) * FillDdui::pageSize < current->matches.size()) {
-                ++current->page;
-                current->updatePage();
+        }, {.disabled = search->previousDisabled, .visible = visible})
+        .button(text("menu.block_next"), [search] {
+            if ((search->page + 1) * BlockSearch::pageSize < search->matches.size()) {
+                ++search->page;
+                search->updatePage();
             }
-        }, {.disabled = state->nextDisabled})
-        .divider();
-    for (size_t i = 0; i < state->rows.size(); ++i) {
-        auto& row = state->rows[i];
-        state->form.button(row.label, [weak, i] {
+        }, {.disabled = search->nextDisabled, .visible = visible})
+        .divider({.visible = visible});
+    for (size_t i = 0; i < search->rows.size(); ++i) {
+        auto& row = search->rows[i];
+        form.button(row.label, [weak = weak_from_this(), search, picked, i] {
             auto current = weak.lock();
-            if (!current || current->finished) return;
-            auto index = current->page * FillDdui::pageSize + i;
-            if (index < current->matches.size()) current->pattern.setData(current->matches[index]->id);
+            if (!current || current->finished || !search->visible.getData()) return;
+            auto index = search->page * BlockSearch::pageSize + i;
+            if (index < search->matches.size()) picked(search->matches[index]->id);
         }, {.tooltip = row.tooltip, .visible = row.visible});
     }
-    state->form.divider().button(text("menu.fill_submit"), [weak] {
-        if (auto current = weak.lock()) current->closeAndSubmit();
+    search->query.subscribe([weak = std::weak_ptr{search}](auto const&) {
+        if (auto current = weak.lock()) current->filter();
     });
-    state->query.subscribe([weak](auto const&) {
-        if (auto current = weak.lock(); current && !current->finished) current->filter();
+    visible.subscribe([weak = std::weak_ptr{search}](bool) {
+        if (auto current = weak.lock()) current->updatePage();
     });
-    state->filter();
-    liveFillForms[state->uuid] = state;
-    ll::thread::ServerThreadExecutor::getDefault().execute([weak] {
+    search->filter();
+}
+
+void EditForm::submitButton(std::string label) {
+    form.button(std::move(label), [weak = weak_from_this()] {
+        if (auto current = weak.lock()) current->submit();
+    });
+}
+
+namespace {
+void dispatchForm(mce::UUID uuid, EditForm::Action action) {
+    if (!action) return;
+    ll::thread::ServerThreadExecutor::getDefault().execute([uuid, action = std::move(action)] {
+        if (auto* player = findPlayer(uuid)) action(*player);
+    });
+}
+} // namespace
+
+void EditForm::submit() {
+    if (finished) return;
+    finished = true;
+    if (auto closed = form.close(); !closed) {
+        finished = false;
+        if (auto* player = findPlayer(uuid)) player->sendMessage(tr("menu.blocks_dd_ui_error", closed.error().message()));
+        return;
+    }
+    dispatchForm(uuid, std::move(onSubmit));
+}
+
+void EditForm::show(Action submitted, Action cancelled) {
+    onSubmit = std::move(submitted);
+    onCancel = std::move(cancelled);
+    liveEditForms[uuid] = shared_from_this();
+    ll::thread::ServerThreadExecutor::getDefault().execute([weak = weak_from_this()] {
         auto current = weak.lock();
         if (!current || current->finished) return;
-        auto shown = current->form.show([weak](ll::ui::CustomForm::Result) {
-            if (auto current = weak.lock()) {
-                current->finished = true;
-                liveFillForms.erase(current->uuid);
+        auto finish = [weak](ll::ui::CustomForm::Result result) {
+            auto state = weak.lock();
+            if (!state) return;
+            if (!state->finished) {
+                if (result && *result == ll::ui::ScreenCloseReason::ClientCanceled) {
+                    dispatchForm(state->uuid, std::move(state->onCancel));
+                } else if (!result || *result == ll::ui::ScreenCloseReason::InvalidForm
+                           || *result == ll::ui::ScreenCloseReason::UserBusy) {
+                    if (auto* player = findPlayer(state->uuid)) player->sendMessage(text("menu.edit_dd_ui_error"));
+                }
             }
-        });
-        if (!shown) {
+            state->finished = true;
+            if (auto it = liveEditForms.find(state->uuid); it != liveEditForms.end() && it->second == state)
+                liveEditForms.erase(it);
+        };
+        auto shown = current->form.show(std::move(finish));
+        if (!shown && !current->finished) {
             current->finished = true;
-            liveFillForms.erase(current->uuid);
-            if (auto* player = findPlayer(current->uuid)) player->sendMessage(text("menu.fill_dd_ui_error"));
+            liveEditForms.erase(current->uuid);
+            if (auto* player = findPlayer(current->uuid)) player->sendMessage(text("menu.edit_dd_ui_error"));
         }
     });
 }
 
+void openFillDdui(Player& player, std::string error, FillSubmitted submitted) {
+    auto const& menu = getSession(player).menu;
+    auto state = std::make_shared<EditForm>(player, text("menu.fill_title"));
+    ll::ui::ObservableNumber shape(double(menu.fillShape), {.clientWritable = true});
+    ll::ui::ObservableBoolean instant(menu.instantFill, {.clientWritable = true});
+    ll::ui::ObservableString pattern(menu.fillPattern, {.clientWritable = true});
+    if (!error.empty()) state->form.label("§c" + error + "§r");
+    state->form.label(text("menu.pattern_hint"))
+        .dropdown(text("menu.shape"), shape, {
+            {text("menu.shape_all"), 0.0, {}},
+            {text("menu.shape_walls"), 1.0, {}},
+            {text("menu.shape_faces"), 2.0, {}}
+        })
+        .toggle(text("menu.fill_instant"), instant)
+        .textField(text("menu.pattern_input"), pattern, {.description = text("menu.pattern_example")});
+    state->blockSearch(player, [weak = std::weak_ptr{state}, pattern, instant](std::string const& id) mutable {
+        pattern.setData(id);
+        if (auto current = weak.lock(); current && instant.getData()) current->submit();
+    });
+    state->submitButton(text("menu.fill_submit"));
+    instant.subscribe([uuid = state->uuid](bool value) {
+        if (auto* session = findSession(uuid)) session->menu.instantFill = value;
+    });
+    state->show([shape, pattern, submitted = std::move(submitted)](Player& target) {
+        auto value = shape.getData();
+        auto index = std::isfinite(value) ? size_t(std::clamp(value, 0.0, 2.0)) : 0;
+        submitted(target, index, pattern.getData());
+    });
+}
 
 void closeBlockBrowsers() {
     auto active = std::move(liveBrowsers);
@@ -759,9 +772,9 @@ void closeBlockBrowsers() {
         state->finished = true;
         (void)state->form.close();
     }
-    auto fills = std::move(liveFillForms);
-    liveFillForms.clear();
-    for (auto const& [_, state] : fills) {
+    auto edits = std::move(liveEditForms);
+    liveEditForms.clear();
+    for (auto const& [_, state] : edits) {
         state->finished = true;
         (void)state->form.close();
     }
