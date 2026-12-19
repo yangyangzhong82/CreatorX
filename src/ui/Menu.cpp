@@ -646,12 +646,12 @@ void openBrushMenu(Player& player, Values const& saved, std::string const& error
     auto const& item = player.getSelectedItem();
     BrushBinding const* current = nullptr;
     if (!item.isNull()) {
-        auto it = session.brushBindings.find(item.getTypeName());
+        auto it = session.brushBindings.find(brushItemKey(item));
         if (it != session.brushBindings.end()) current = &it->second;
     }
     auto state = std::make_shared<EditForm>(player, text("menu.brush_title"));
     auto& form = state->form;
-    auto itemLabel = item.isNull() ? text("menu.brush_no_item") : tr("menu.brush_item", item.getTypeName());
+    auto itemLabel = item.isNull() ? text("menu.brush_no_item") : tr("menu.brush_item", brushItemKey(item));
     form.label(withNotice(error, true, itemLabel));
 
     BrushBinding defaults{};
@@ -677,6 +677,7 @@ void openBrushMenu(Player& player, Values const& saved, std::string const& error
     auto range = input("range", std::to_string(binding.range));
     auto mask = input("mask", binding.maskText);
     auto hollow = toggle("hollow", binding.hollow);
+    auto centered = toggle("centered", binding.centered);
     auto skipAir = toggle("skip_air", binding.skipAir);
     auto original = toggle("original", binding.original);
 
@@ -703,6 +704,7 @@ void openBrushMenu(Player& player, Values const& saved, std::string const& error
         .textField(text("menu.brush_radius"), radius,
                    {.visible = showFor([isBrush](auto a) { return isBrush(a) && a != "clipboard"; })})
         .textField(text("menu.brush_height"), height, {.visible = showFor([](auto a) { return a == "cyl"; })})
+        .toggle(text("menu.brush_centered"), centered, {.visible = showFor([](auto a) { return a == "cyl"; })})
         .textField(text("menu.brush_iterations"), iterations, {.visible = showFor([](auto a) { return a == "smooth"; })})
         .toggle(text("menu.brush_hollow"), hollow, {.visible = shape})
         .toggle(text("menu.paste_skip_air"), skipAir, {.visible = clipboard})
@@ -719,7 +721,7 @@ void openBrushMenu(Player& player, Values const& saved, std::string const& error
                 {"type", type.getData()}, {"pattern", pattern.getData()}, {"radius", radius.getData()},
                 {"height", height.getData()}, {"iterations", iterations.getData()}, {"range", range.getData()},
                 {"mask", mask.getData()}, {"hollow", double(hollow.getData())}, {"skip_air", double(skipAir.getData())},
-                {"original", double(original.getData())}
+                {"original", double(original.getData())}, {"centered", double(centered.getData())}
             }, message);
         };
         std::string message;
@@ -735,6 +737,7 @@ void openBrushMenu(Player& player, Values const& saved, std::string const& error
         if (isShape(action)) {
             arguments = block + " " + radius.getData();
             if (action == "cyl") arguments += " " + height.getData();
+            if (action == "cyl" && centered.getData()) arguments += " -c";
             if (hollow.getData()) arguments += " -h";
         } else if (action == "smooth") {
             arguments = radius.getData() + " " + iterations.getData();

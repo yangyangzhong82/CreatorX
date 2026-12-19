@@ -50,44 +50,48 @@ public:
 class BrushBindingPacket final : public ll::network::Packet {
 public:
     static constexpr std::string_view CustomPacketId = "creatorx:brush_binding";
-    static constexpr uint PacketVersion = 1;
+    static constexpr uint PacketVersion = 2;
     static constexpr bool Optional = true;
     static constexpr PacketSide Side = PacketSide::Client;
 
     std::string item;
-    bool handlesLeft = false;
+    BrushTool tool{};
 
     std::string_view getName() const override { return CustomPacketId; }
     PacketRuntimeId getRuntimeId() const override { return getPacketRuntimeId<BrushBindingPacket>; }
     void write(BinaryStream& stream) const override {
-        stream.writeBool(handlesLeft, nullptr, nullptr);
+        stream.writeByte(static_cast<uchar>(tool), nullptr, nullptr);
         stream.writeString(item, nullptr, nullptr);
     }
     Bedrock::Result<void> read(ReadOnlyBinaryStream& stream) override {
-        auto left = stream.getBool();
-        if (!left) return nonstd::unexpected(left.error());
-        handlesLeft = *left;
-        return stream.getString(item, 512);
+        auto value = stream.getByte();
+        if (!value) return nonstd::unexpected(value.error());
+        tool = static_cast<BrushTool>(*value);
+        return stream.getString(item, 4096);
     }
 };
 
 class BrushClickPacket final : public ll::network::Packet {
 public:
     static constexpr std::string_view CustomPacketId = "creatorx:brush_click";
-    static constexpr uint PacketVersion = 1;
+    static constexpr uint PacketVersion = 2;
     static constexpr bool Optional = true;
     static constexpr PacketSide Side = PacketSide::Server;
 
-    bool left = false;
+    BrushInput input{};
+    std::string item;
 
     std::string_view getName() const override { return CustomPacketId; }
     PacketRuntimeId getRuntimeId() const override { return getPacketRuntimeId<BrushClickPacket>; }
-    void write(BinaryStream& stream) const override { stream.writeBool(left, nullptr, nullptr); }
+    void write(BinaryStream& stream) const override {
+        stream.writeByte(static_cast<uchar>(input), nullptr, nullptr);
+        stream.writeString(item, nullptr, nullptr);
+    }
     Bedrock::Result<void> read(ReadOnlyBinaryStream& stream) override {
-        auto result = stream.getBool();
+        auto result = stream.getByte();
         if (!result) return nonstd::unexpected(result.error());
-        left = *result;
-        return {};
+        input = static_cast<BrushInput>(*result);
+        return stream.getString(item, 4096);
     }
 };
 
@@ -95,11 +99,12 @@ class BrushClickHandler final : public IPacketHandler {
 public:
     void handle(NetworkIdentifier const& source, NetEventCallback&, PacketSide, ll::network::Packet const& raw) const override {
         auto const& packet = static_cast<BrushClickPacket const&>(raw);
-        ll::thread::ServerThreadExecutor::getDefault().execute([source, subId = packet.mSenderSubId, left = packet.left] {
+        ll::thread::ServerThreadExecutor::getDefault().execute([source, subId = packet.mSenderSubId,
+                                                              input = packet.input, item = packet.item] {
             auto network = ll::service::getServerNetworkHandler(false);
             if (!network) return;
             if (auto* player = network->_getServerPlayer(source, subId)) {
-                handleBrushClick(*player, player->getSelectedItem(), left);
+                handleBrushInput(*player, input, item);
             }
         });
     }
@@ -110,7 +115,9 @@ ll::event::ListenerPtr serverTick;
 ll::event::ListenerPtr clientTick, exitListener, mouseListener;
 std::mutex brushBindingMutex;
 std::string boundBrushItem;
-bool brushHandlesLeft = false;
+BrushTool boundTool{};
+bool drawing = false;
+Clock::time_point nextDab{};
 
 class BrushBindingHandler final : public IPacketHandler {
 public:
@@ -118,38 +125,74 @@ public:
         auto const& packet = static_cast<BrushBindingPacket const&>(raw);
         std::lock_guard lock(brushBindingMutex);
         boundBrushItem = packet.item;
-        brushHandlesLeft = packet.handlesLeft;
+        boundTool = packet.tool;
+        drawing = false;
     }
 } brushBindingHandler;
 
 void resetBrushBinding() {
     std::lock_guard lock(brushBindingMutex);
     boundBrushItem.clear();
-    brushHandlesLeft = false;
+    drawing = false;
 }
 
 void sendBrushClick(ll::event::MouseInputEvent& event) {
-    if (event.isCancelled() || event.buttonData() != MouseAction::DataDown) return;
     auto action = event.actionButtonId();
-    if (action != MouseAction::ActionLeft && action != MouseAction::ActionRight) return;
+    if (action == MouseAction::ActionRight && event.buttonData() == MouseAction::DataUp) {
+        std::lock_guard lock(brushBindingMutex);
+        drawing = false;
+        return;
+    }
+    bool wheel = action == MouseAction::ActionWheel;
+    if (event.isCancelled() || (!wheel && event.buttonData() != MouseAction::DataDown)) return;
+    if (!wheel && action != MouseAction::ActionLeft && action != MouseAction::ActionRight) return;
     auto client = ll::service::getClientInstance();
     if (!client || !client->isInGameInputEnabled()) return;
     auto* player = client->getLocalPlayer();
     if (!player) return;
 
-    bool left = action == MouseAction::ActionLeft;
-    {
-        std::lock_guard lock(brushBindingMutex);
-        if (boundBrushItem.empty() || (left && !brushHandlesLeft)) return;
-        auto const& item = player->getSelectedItem();
-        if (item.isNull() || item.getTypeName() != boundBrushItem) return;
-    }
     BrushClickPacket packet;
     if (!packet.canSendToServer()) return;
+    {
+        std::lock_guard lock(brushBindingMutex);
+        if (boundBrushItem.empty() || brushItemKey(player->getSelectedItem()) != boundBrushItem) return;
+        packet.item = boundBrushItem;
+        if (wheel) {
+            if (!hasRadius(boundTool) || !player->isSneaking() || !event.buttonData()) return;
+            packet.input = event.buttonData() > 0 ? BrushInput::grow : BrushInput::shrink;
+        } else if (action == MouseAction::ActionLeft) {
+            if (!handlesLeft(boundTool)) return;
+            packet.input = BrushInput::left;
+        } else {
+            packet.input = BrushInput::right;
+            drawing = !isTool(boundTool);
+            nextDab = Clock::now() + std::chrono::milliseconds(200);
+        }
+    }
     packet.mSenderSubId = player->getClientSubId();
-    packet.left = left;
     event.cancel();
     packet.sendToServer();
+}
+
+// 仅在按住时逐次采样，服务端不会在松开或断线后继续绘制。
+void tickBrushInput() {
+    std::unique_lock lock(brushBindingMutex);
+    if (!drawing) return;
+    auto client = ll::service::getClientInstance();
+    auto* player = client && client->isInGameInputEnabled() ? client->getLocalPlayer() : nullptr;
+    if (!player || brushItemKey(player->getSelectedItem()) != boundBrushItem) {
+        drawing = false;
+        return;
+    }
+    auto now = Clock::now();
+    if (now < nextDab) return;
+    nextDab = now + std::chrono::milliseconds(90);
+    BrushClickPacket packet;
+    packet.item = boundBrushItem;
+    packet.input = BrushInput::held;
+    packet.mSenderSubId = player->getClientSubId();
+    lock.unlock();
+    if (packet.canSendToServer()) packet.sendToServer();
 }
 
 std::atomic_bool hudEnabled=true,localCoordinates=true;
@@ -186,11 +229,11 @@ public:
 }
 bool hasEnhancedClient(Player const& player) { return StatusPacket::canSendTo(player); }
 
-bool syncBrushBinding(Player const& player, std::string_view item, bool handlesLeft) {
+bool syncBrushBinding(Player const& player, std::string_view item, BrushTool tool) {
     BrushBindingPacket packet;
     if (!packet.canSendTo(player)) return false;
     packet.item = item;
-    packet.handlesLeft = handlesLeft;
+    packet.tool = tool;
     packet.sendTo(player);
     return true;
 }
@@ -242,19 +285,23 @@ void refreshEnhancementOptions() {
 void enableEnhancements() {
     refreshEnhancementOptions();
     serverTick=ll::event::EventBus::getInstance().emplaceListener<ll::event::ServerLevelTickEvent>([ticks=0](auto& event) mutable {
-        if (++ticks<20) return;
-        ticks=0;
-        event.level().forEachPlayer(std::function<bool(Player&)>([](Player& player) {
+        if (++ticks % 4) return;
+        bool refreshAll = ticks == 20;
+        if (refreshAll) ticks = 0;
+        event.level().forEachPlayer(std::function<bool(Player&)>([refreshAll](Player& player) {
             if (!hasEnhancedClient(player)) return true;
             auto session=findSession(player.getUuid());
             if (!session) return true;
+            auto brush = brushHud(player);
+            if (!refreshAll && brush.empty() && !session->brushHudVisible) return true;
+            session->brushHudVisible = !brush.empty();
             auto now = Clock::now();
             auto progress = exec::jobPercent(player.getUuid());
             if (progress) session->lastHudActivity = now;
             // 运行任务时由 JobScheduler 独占动作栏进度显示。
             bool visible = session->showHud && !progress
-                && session->lastHudActivity != Clock::time_point{}
-                && now - session->lastHudActivity < std::chrono::seconds(session->hudIdleSeconds);
+                && (!brush.empty() || (session->lastHudActivity != Clock::time_point{}
+                && now - session->lastHudActivity < std::chrono::seconds(session->hudIdleSeconds)));
             if (!visible) {
                 if (session->hudVisible != false) {
                     StatusPacket{}.sendTo(player);
@@ -264,7 +311,7 @@ void enableEnhancements() {
             }
 
             StatusPacket packet;
-            packet.text="CreatorX";
+            packet.text = brush.empty() ? "CreatorX" : std::move(brush);
             if (session->dimension==int(player.getDimensionId())) if(auto size=session->cuboid.size()) packet.text+=tr("hud.selection",size->x,size->y,size->z);
             if(session->clipboard) {auto size=session->clipboard->size; packet.text+=tr("hud.clipboard",size.x,size.y,size.z);}
             packet.text+=tr("hud.history",session->history.undoCount(),session->history.redoCount());
@@ -276,7 +323,8 @@ void enableEnhancements() {
 #ifdef LL_PLAT_C
     mouseListener = ll::event::EventBus::getInstance().emplaceListener<ll::event::MouseInputEvent>(sendBrushClick);
     clientTick=ll::event::EventBus::getInstance().emplaceListener<ll::event::ClientLevelTickEvent>([ticks=0](auto&) mutable {
-        if(++ticks<10) return;
+        tickBrushInput();
+        if(++ticks<4) return;
         ticks=0;
         auto client=ll::service::getClientInstance();
         if(!client) return;

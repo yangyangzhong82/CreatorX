@@ -152,6 +152,7 @@ PlayerSession& getSession(mce::UUID const& uuid) {
                         if (entry.contains("iterations")) binding.iterations = int(entry["iterations"]);
                         if (entry.contains("range")) binding.range = int(entry["range"]);
                         if (entry.contains("hollow")) binding.hollow = bool(entry["hollow"]);
+                        if (entry.contains("centered")) binding.centered = bool(entry["centered"]);
                         if (entry.contains("skip_air")) binding.skipAir = bool(entry["skip_air"]);
                         if (entry.contains("original")) binding.original = bool(entry["original"]);
                         it->second.brushBindings.emplace(std::string(std::string_view(entry["item"])), std::move(binding));
@@ -223,6 +224,7 @@ void saveSession(mce::UUID const& uuid) {
                 {"iterations", binding.iterations},
                 {"range", binding.range},
                 {"hollow", binding.hollow},
+                {"centered", binding.centered},
                 {"skip_air", binding.skipAir},
                 {"original", binding.original}
             }));

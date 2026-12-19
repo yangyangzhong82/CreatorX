@@ -115,11 +115,12 @@ void finishEdit(
     std::string const& error,
     Clock::time_point  start
 ) {
-    if (auto* session = findSession(owner)) session->history.push(std::move(changes));
+    auto* session = findSession(owner);
+    bool continuing = session && session->history.push(std::move(changes));
     saveSession(owner);
     switch (end) {
     case exec::JobEnd::completed:
-        tell(player, tr("edit.done", changed, fmt::format("{:.1f}", secondsSince(start))));
+        if (!continuing) tell(player, tr("edit.done", changed, fmt::format("{:.1f}", secondsSince(start))));
         break;
     case exec::JobEnd::cancelled:
         tell(player, tr("edit.cancelled", changed));
@@ -1015,7 +1016,10 @@ public:
     : mOwner(owner),
       mUndo(undo),
       mSets(std::move(sets)), mRequester(requester) {
-        for (auto const& changes : mSets) mTotal += changes.size();
+        for (size_t i = 0; i < mSets.size(); ++i) {
+            mTotal += mSets[i].size();
+            if (!i || !mSets[i].sameStroke(mSets[i - 1])) ++mSteps;
+        }
     }
 
     std::uint64_t total() const override { return mTotal; }
@@ -1084,7 +1088,7 @@ public:
         } else saveSession(mOwner);
         switch (end) {
         case exec::JobEnd::completed:
-            report(player, tr(mUndo ? "history.undone" : "history.redone", mSets.size(), mDone));
+            report(player, tr(mUndo ? "history.undone" : "history.redone", mSteps, mDone));
             break;
         case exec::JobEnd::cancelled:
             report(player, tr("history.cancelled", mDone));
@@ -1134,7 +1138,7 @@ private:
     std::vector<ChangeSet> mSets;
     std::optional<mce::UUID> mRequester;
     ChunkAccess            mChunks;
-    std::size_t            mSet = 0, mApplied = 0;
+    std::size_t            mSet = 0, mApplied = 0, mSteps = 0;
     bool                   mReleaseAfterSet = false;
     bool                   mWarned = false;
     std::uint64_t          mTotal = 0, mDone = 0;

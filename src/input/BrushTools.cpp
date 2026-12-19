@@ -54,16 +54,12 @@ constexpr int  maxRadius     = 64;
 constexpr int  maxHeight     = 384;
 constexpr int  maxIterations = 10;
 constexpr int  maxRange      = 128;
-constexpr auto clickInterval = std::chrono::milliseconds(200);
+constexpr auto clickInterval = std::chrono::milliseconds(75);
 using Clock                  = std::chrono::steady_clock;
 
 ll::event::ListenerPtr commandListener, previewListener;
 
 enum class BindingOption { size, mat, mask, range, none };
-
-bool isTool(BrushBinding const& binding) { return binding.tool == BrushTool::info || binding.tool == BrushTool::repl; }
-
-bool hasRadius(BrushBinding const& binding) { return !isTool(binding) && binding.tool != BrushTool::clipboard; }
 
 bool canUseBindings(Player const& player) {
     return !player.isClientSide() && !player.getLevel().isClientSide()
@@ -113,23 +109,27 @@ void bind(Player& player, Feedback const& output, BrushBinding binding, std::str
         output.error(tr("brush.no_item"));
         return;
     }
-    auto  type        = item.getTypeName();
+    auto  type        = brushItemKey(item);
     auto& session     = getSession(player);
-    bool  handlesLeft = isTool(binding);
+    auto  tool        = binding.tool;
+    session.history.endStroke();
+    session.lastBrushItem.clear();
     session.brushBindings.insert_or_assign(type, std::move(binding));
-    if (syncBrushBinding(player, type, handlesLeft)) session.syncedBrushItem = type;
+    if (syncBrushBinding(player, type, tool)) session.syncedBrushItem = type;
     saveSession(player.getUuid());
     output.success(tr("brush.bound", name, type));
 }
 
 void bindBrush(Player& player, Feedback const& output, BrushAction action, std::string_view raw) {
     bool shape = action == BrushAction::sphere || action == BrushAction::cyl;
-    auto args = parseFlags(raw, shape ? "h" : action == BrushAction::clipboard ? "ao" : "", "help.brush", output);
+    auto flags = action == BrushAction::cyl ? "hc" : shape ? "h" : action == BrushAction::clipboard ? "ao" : "";
+    auto args = parseFlags(raw, flags, "help.brush", output);
     if (!args) return;
     auto const& tokens = args->positional;
     BrushBinding binding{};
     size_t i = 0;
     binding.hollow = args->has('h');
+    binding.centered = args->has('c');
     if (action == BrushAction::clipboard) {
         if (!tokens.empty()) {
             output.error(tr("help.brush"));
@@ -208,7 +208,7 @@ void bindTool(Player& player, Feedback const& output, ToolAction action, std::st
 void updateBinding(Player& player, Feedback const& output, BindingOption option, std::string_view raw) {
     auto const& item    = player.getSelectedItem();
     auto&       session = getSession(player);
-    auto        it      = item.isNull() ? session.brushBindings.end() : session.brushBindings.find(item.getTypeName());
+    auto        it      = session.brushBindings.find(brushItemKey(item));
     if (it == session.brushBindings.end()) {
         output.error(tr("brush.no_binding"));
         return;
@@ -218,12 +218,14 @@ void updateBinding(Player& player, Feedback const& output, BindingOption option,
     switch (option) {
     case BindingOption::none:
         session.brushBindings.erase(it);
-        if (syncBrushBinding(player, {}, false)) session.syncedBrushItem.clear();
+        session.history.endStroke();
+        session.lastBrushItem.clear();
+        if (syncBrushBinding(player, {}, {})) session.syncedBrushItem.clear();
         saveSession(player.getUuid());
         output.success(tr("brush.unbound"));
         return;
     case BindingOption::size:
-        if (!hasRadius(binding) || tokens.size() != 1) {
+        if (!hasRadius(binding.tool) || tokens.size() != 1) {
             output.error(tr("help.brush-size"));
             return;
         }
@@ -244,7 +246,7 @@ void updateBinding(Player& player, Feedback const& output, BindingOption option,
         if (!readPattern(player, output, binding, raw)) return;
         break;
     case BindingOption::mask:
-        if (isTool(binding)) {
+        if (isTool(binding.tool)) {
             output.error(tr("brush.mask_only"));
             return;
         }
@@ -366,15 +368,36 @@ void registerCommands(CommandRegistry& registry) {
 }
 
 bool insideShape(BrushBinding const& binding, core::Vec3i offset) {
-    double radius   = binding.radius + 0.5;
+    double radius   = binding.shapeRadius();
     int    distance = offset.x * offset.x + offset.z * offset.z;
     if (binding.tool == BrushTool::sphere) distance += offset.y * offset.y;
     return distance <= radius * radius;
 }
 
-void applyBrush(Player& player, Feedback const& output, BrushBinding const& binding, core::Vec3i target) {
+core::Box brushBounds(Player const& player, BrushBinding const& binding, core::Vec3i target) {
+    auto const& range = *player.getDimension().mHeightRange;
+    int radius = binding.radius;
+    int bottom = target.y - radius, top = target.y + radius;
+    if (binding.tool == BrushTool::cyl) {
+        bottom = target.y - (binding.centered ? binding.height / 2 : 0);
+        top = bottom + binding.height - 1;
+    }
+    return {
+        {target.x - radius, std::max(int(range.mMin), bottom), target.z - radius},
+        {target.x + radius, std::min(int(range.mMax) - 1, top), target.z + radius}
+    };
+}
+
+void applyBrush(Player& player, Feedback const& output, BrushBinding const& binding, core::Vec3i target, bool held) {
+    auto beginStroke = [key = brushItemKey(player.getSelectedItem()), target](Player& owner) {
+        auto& session = getSession(owner);
+        session.history.beginBrush(key, owner.getDimensionId());
+        session.lastBrushTarget = target;
+    };
     if (binding.tool == BrushTool::clipboard) {
-        pasteClipboardAtBrush(player, output, target, binding.skipAir, binding.original, binding.mask);
+        auto const& clipboard = getSession(player).clipboard;
+        if (held && (binding.original || !clipboard || clipboard->volume() > config.limits.confirmThreshold)) return;
+        pasteClipboardAtBrush(player, output, target, binding.skipAir, binding.original, binding.mask, beginStroke);
         return;
     }
     if (binding.pattern && !binding.pattern->isAllowed()) {
@@ -393,30 +416,25 @@ void applyBrush(Player& player, Feedback const& output, BrushBinding const& bind
         return;
     }
 
-    auto const& range    = *player.getDimension().mHeightRange;
-    int         radius   = binding.radius;
-    bool        cylinder = binding.tool == BrushTool::cyl;
-    core::Box   box{
-        {target.x - radius, cylinder ? target.y : std::max(int(range.mMin), target.y - radius),                                   target.z - radius},
-        {target.x + radius,
-         std::min(int(range.mMax) - 1,                                      target.y + (cylinder ? binding.height - 1 : radius)),
-         target.z + radius                                                                                                                         }
-    };
+    auto box = brushBounds(player, binding, target);
     auto estimate = box.volume();
     if (binding.tool == BrushTool::gravity) {
+        auto const& range = *player.getDimension().mHeightRange;
         estimate = std::uint64_t(box.size().x) * box.size().z * (box.max.y - range.mMin + 1);
     }
+    // 需要确认的大操作只响应初次按下，避免连续弹窗。
+    if (held && estimate > config.limits.confirmThreshold) return;
     if (binding.tool == BrushTool::smooth || binding.tool == BrushTool::gravity) {
         auto job = edit::makeTerrainBrush(
             uuid,
             dimension,
             target,
             box,
-            radius,
+            binding.radius,
             binding.tool == BrushTool::smooth ? binding.iterations : 0,
             binding.mask
         );
-        submitEditJob(player, output, std::move(job), estimate);
+        submitEditJob(player, output, std::move(job), estimate, beginStroke);
         return;
     }
 
@@ -444,13 +462,13 @@ void applyBrush(Player& player, Feedback const& output, BrushBinding const& bind
         box,
         *binding.pattern,
         std::move(filter),
-        cylinder ? "brush cyl" : "brush sphere",
+        binding.tool == BrushTool::cyl ? "brush cyl" : "brush sphere",
         binding.mask && binding.mask->needsNeighbors()
     );
-    submitEditJob(player, output, std::move(job), estimate);
+    submitEditJob(player, output, std::move(job), estimate, beginStroke);
 }
 
-void inspectBlock(Feedback const& output, BlockSource const& region, BlockPos const& pos, Block const& block) {
+std::string blockStates(Block const& block) {
     auto const& definition = *block.mSerializationId;
     std::string states;
     if (definition.contains("states")) {
@@ -462,7 +480,11 @@ void inspectBlock(Feedback const& output, BlockSource const& region, BlockPos co
             else states += value.toSnbt(SnbtFormat::Minimize);
         }
     }
-    output.success(tr("brush.block_info", pos.x, pos.y, pos.z, block.getTypeName(), states));
+    return states;
+}
+
+void inspectBlock(Feedback const& output, BlockSource const& region, BlockPos const& pos, Block const& block) {
+    output.success(tr("brush.block_info", pos.x, pos.y, pos.z, block.getTypeName(), blockStates(block)));
     if (auto* entity = region.getBlockEntity(pos)) {
         CompoundTag tag;
         if (entity->save(tag, SaveContext{})) output.success(tr("brush.block_nbt", tag.toSnbt(SnbtFormat::Minimize)));
@@ -473,24 +495,48 @@ bool updatePreview(Player& player) {
     auto& session = getSession(player);
     if (session.brushBindings.empty() && session.syncedBrushItem.empty()) return true;
     auto const& item = player.getSelectedItem();
-    auto        type = item.isNull() ? std::string{} : item.getTypeName();
+    auto        type = brushItemKey(item);
     auto        it   = session.brushBindings.find(type);
     if (!canUseBindings(player) || it == session.brushBindings.end()) {
-        if (!session.syncedBrushItem.empty() && syncBrushBinding(player, {}, false)) session.syncedBrushItem.clear();
+        if (!session.syncedBrushItem.empty() && syncBrushBinding(player, {}, {})) session.syncedBrushItem.clear();
         return true;
     }
     auto const& binding = it->second;
-    if (session.syncedBrushItem != type && syncBrushBinding(player, type, isTool(binding))) {
+    if (session.syncedBrushItem != type && syncBrushBinding(player, type, binding.tool)) {
         session.syncedBrushItem = std::move(type);
     }
-    if (isTool(binding) || config.visual.mode == "none" || config.visual.mode == "particles"
+    if (isTool(binding.tool) || config.visual.mode == "none" || config.visual.mode == "particles"
         || config.visual.maxDistance <= 0 || !hasEnhancedClient(player))
         return true;
-    if (auto target = traceTarget(player, binding.range)) showBrushTarget(player, *target);
+    if (auto target = traceTarget(player, binding.range)) {
+        showBrushTarget(player, *target, binding, brushBounds(player, binding, *target));
+    }
     return true;
 }
 
 } // namespace
+
+std::string brushItemKey(ItemStack const& item) {
+    if (item.isNull()) return {};
+    auto key = item.getTypeName();
+    // 未命名物品保留原键，已保存的绑定可直接使用。
+    if (auto name = item.getCustomName(); !name.empty()) key += " · " + name;
+    return key;
+}
+
+std::string brushHud(Player const& player) {
+    auto* session = findSession(player.getUuid());
+    if (!session || session->brushBindings.empty() || !canUseBindings(player)) return {};
+    auto it = session->brushBindings.find(brushItemKey(player.getSelectedItem()));
+    if (it == session->brushBindings.end()) return {};
+    auto const& binding = it->second;
+    constexpr std::array names{"sphere", "cyl", "smooth", "clipboard", "gravity", "info", "repl"};
+    std::string text(tr("menu.brush_" + std::string(names[size_t(binding.tool)])));
+    if (hasRadius(binding.tool)) text += tr("hud.brush_radius", binding.radius);
+    if (binding.tool == BrushTool::cyl) text += tr("hud.brush_height", binding.height);
+    if (!binding.patternText.empty()) text += " | " + binding.patternText;
+    return text;
+}
 
 void executeBrush(Player& player, Feedback const& output, std::string_view action, std::string_view arguments) {
     static constexpr std::array actions{"sphere", "cyl", "smooth", "clipboard", "gravity"};
@@ -516,29 +562,53 @@ void executeBrushOption(Player& player, Feedback const& output, std::string_view
     else if (option == "none") updateBinding(player, output, BindingOption::none, arguments);
 }
 
-bool handleBrushClick(Player& player, ItemStack const& item, bool left) {
+void handleBrushInput(Player& player, BrushInput input, std::string_view itemKey) {
+    auto const& item = player.getSelectedItem();
+    if (itemKey.empty() || itemKey != brushItemKey(item) || !canUseBindings(player)) return;
+    if (input == BrushInput::grow || input == BrushInput::shrink) {
+        auto& session = getSession(player);
+        auto it = session.brushBindings.find(std::string(itemKey));
+        if (!player.isSneaking() || it == session.brushBindings.end() || !hasRadius(it->second.tool)) return;
+        auto& radius = it->second.radius;
+        auto next = std::clamp(radius + (input == BrushInput::grow ? 1 : -1), 1, maxRadius);
+        if (next != radius) {
+            radius = next;
+            session.lastBrushTarget.reset();
+            noteHudActivity(player);
+            saveSession(player.getUuid());
+        }
+    } else if (input == BrushInput::right || input == BrushInput::left || input == BrushInput::held) {
+        handleBrushClick(player, item, input == BrushInput::left, input == BrushInput::held);
+    }
+}
+
+bool handleBrushClick(Player& player, ItemStack const& item, bool left, bool held) {
     if (!canUseBindings(player) || item.isNull()) return false;
     auto& session = getSession(player);
     if (session.brushBindings.empty()) return false;
-    auto type = item.getTypeName();
+    auto type = brushItemKey(item);
     auto it   = session.brushBindings.find(type);
-    if (it == session.brushBindings.end() || (left && !isTool(it->second))) return false;
+    if (it == session.brushBindings.end() || (left && !handlesLeft(it->second.tool))) return false;
     auto const& selected = player.getSelectedItem();
-    if (&selected != &item && (selected.isNull() || selected.getTypeName() != type)) return false;
+    if (&selected != &item && brushItemKey(selected) != type) return false;
+    auto& binding = it->second;
+    if (held && (isTool(binding.tool) || type != session.lastBrushItem || exec::hasJob(player.getUuid()))) return true;
 
     auto  now  = Clock::now();
     auto& last = left ? session.lastBrushLeft : session.lastBrushRight;
-    if (now - last < clickInterval) return true;
+    auto interval = left || isTool(binding.tool) ? std::chrono::milliseconds(200) : clickInterval;
+    if (type == session.lastBrushItem && now - last < interval) return true;
     last = now;
+    session.lastBrushItem = type;
+    if (!held) session.lastBrushTarget.reset();
 
-    auto&    binding = it->second;
-    Feedback output(player);
+    Feedback output = held ? Feedback{} : Feedback(player);
     auto     target = traceTarget(player, binding.range);
     if (!target) {
         output.error(tr("selection.no_target", binding.range));
         return true;
     }
-    if (binding.tool == BrushTool::info || (binding.tool == BrushTool::repl && left)) {
+    if (binding.tool == BrushTool::info || left) {
         auto const& region = player.getDimensionBlockSource();
         BlockPos    pos{target->x, target->y, target->z};
         auto const& block = region.getBlock(pos);
@@ -547,11 +617,15 @@ bool handleBrushClick(Player& player, ItemStack const& item, bool left) {
         else {
             binding.pattern = edit::Pattern::single(block);
             binding.patternText = block.getTypeName();
+            if (!isTool(binding.tool)) {
+                if (auto states = blockStates(block); !states.empty()) binding.patternText += "[" + states + "]";
+                session.history.endStroke();
+            }
             saveSession(player.getUuid());
             output.success(tr("brush.sampled", block.getTypeName()));
         }
     } else {
-        applyBrush(player, output, binding, *target);
+        if (!held || target != session.lastBrushTarget) applyBrush(player, output, binding, *target, held);
     }
     return true;
 }
@@ -579,7 +653,7 @@ void disableBrushTools() {
     if (auto level = ll::service::getLevel()) {
         level->forEachPlayer(std::function<bool(Player&)>([](Player& player) {
             auto* session = findSession(player.getUuid());
-            if (session && !session->syncedBrushItem.empty()) syncBrushBinding(player, {}, false);
+            if (session && !session->syncedBrushItem.empty()) syncBrushBinding(player, {}, {});
             return true;
         }));
     }

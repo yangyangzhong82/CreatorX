@@ -7,6 +7,7 @@
 #include <chrono>
 #include <atomic>
 #include <optional>
+#include <utility>
 #include <fmt/chrono.h>
 
 #include "mc/deps/nbt/CompoundTag.h"
@@ -193,6 +194,7 @@ CompoundTag ChangeSet::reference() {
     tag["dimension"]=mDimension;
     tag["label"]=label;
     tag["created"]=created;
+    if (stroke) tag["stroke"] = stroke;
     return tag;
 }
 
@@ -204,6 +206,7 @@ ChangeSet ChangeSet::fromReference(CompoundTag const& tag) {
     result.mStoredSize=tag["size"].get<size_t>();
     result.label=std::string(std::string_view(tag["label"]));
     result.created=tag["created"].get<std::int64_t>();
+    if (tag.contains("stroke")) result.stroke = tag["stroke"].get<std::int64_t>();
     result.mPool.reset();
     return result;
 }
@@ -215,6 +218,7 @@ void ChangeSet::ensureLoaded() {
     auto restored = deserialize(storage::readNbt(path));
     restored.mStoredSize = restored.size();
     restored.mDiskPath = std::move(path);
+    restored.stroke = stroke;
     *this = std::move(restored);
 }
 
@@ -317,6 +321,7 @@ ChangeSet ChangeSet::splitTail(size_t from) {
     tail.mPool = mPool;
     tail.label = label;
     tail.created = created;
+    tail.stroke = stroke;
     if(from<mEntries.size()) {
         tail.mEntries.assign(mEntries.begin()+std::ptrdiff_t(from),mEntries.end());
         mEntries.resize(from);
@@ -391,11 +396,24 @@ bool writeBlock(
     return true;
 }
 
-void History::push(ChangeSet changes) {
-    if (changes.empty()) return;
+void History::beginBrush(std::string const& item, int dimension) {
+    auto now = std::chrono::steady_clock::now();
+    bool continuing = !mUndo.empty() && mUndo.back().stroke && mUndo.back().dimension() == dimension
+        && item == mLastBrush && now - mLastBrushTime <= std::chrono::seconds(1);
+    mPendingStroke = continuing ? mUndo.back().stroke : std::chrono::system_clock::now().time_since_epoch().count();
+    mLastBrush = item;
+    mLastBrushTime = now;
+}
+
+bool History::push(ChangeSet changes) {
+    changes.stroke = std::exchange(mPendingStroke, 0);
+    bool continuing = !mUndo.empty() && changes.sameStroke(mUndo.back());
+    if (!changes.stroke || (changes.empty() && !continuing)) endStroke();
+    if (changes.empty()) return continuing;
     mRedo.clear();
     mUndo.push_back(std::move(changes));
     trim();
+    return continuing;
 }
 
 void History::pushUndo(ChangeSet changes) {
@@ -411,21 +429,35 @@ void History::pushRedo(ChangeSet changes) {
 }
 
 namespace {
+size_t stepCount(std::deque<ChangeSet> const& stack) {
+    size_t count = 0;
+    for (size_t i = 0; i < stack.size(); ++i) {
+        if (!i || !stack[i].sameStroke(stack[i - 1])) ++count;
+    }
+    return count;
+}
+
 std::vector<ChangeSet> popBack(std::deque<ChangeSet>& stack, size_t count) {
     std::vector<ChangeSet> result;
     while (count-- && !stack.empty()) {
-        result.push_back(std::move(stack.back()));
-        stack.pop_back();
+        do {
+            result.push_back(std::move(stack.back()));
+            stack.pop_back();
+        } while (!stack.empty() && result.back().sameStroke(stack.back()));
     }
     return result;
 }
 } // namespace
 
-std::vector<ChangeSet> History::popUndo(size_t count) { return popBack(mUndo, count); }
+size_t History::undoCount() const { return stepCount(mUndo); }
+size_t History::redoCount() const { return stepCount(mRedo); }
 
-std::vector<ChangeSet> History::popRedo(size_t count) { return popBack(mRedo, count); }
+std::vector<ChangeSet> History::popUndo(size_t count) { endStroke(); return popBack(mUndo, count); }
+
+std::vector<ChangeSet> History::popRedo(size_t count) { endStroke(); return popBack(mRedo, count); }
 
 void History::clear() {
+    endStroke();
     mUndo.clear();
     mRedo.clear();
 }
@@ -463,11 +495,15 @@ std::string History::describe() const {
     auto describe=[&](auto const& stack,std::string_view heading) {
         result+=std::string(tr(heading))+"\n";
         size_t number=0;
-        for(auto it=stack.rbegin();it!=stack.rend();++it) {
+        for(auto it=stack.rbegin();it!=stack.rend();) {
+            size_t blocks = it->size();
+            auto next = std::next(it);
+            while (next != stack.rend() && it->sameStroke(*next)) blocks += (next++)->size();
             auto timestamp=std::time_t(it->created);
             std::tm time{};
             localtime_s(&time,&timestamp);
-            result+=fmt::format("{}. {} | {} | {:%Y-%m-%d %H:%M:%S}\n",++number,tr("operation."+it->label),it->size(),time);
+            result+=fmt::format("{}. {} | {} | {:%Y-%m-%d %H:%M:%S}\n",++number,tr("operation."+it->label),blocks,time);
+            it = next;
         }
     };
     describe(mUndo,"history.undo_heading");
@@ -476,7 +512,10 @@ std::string History::describe() const {
 }
 
 void History::trim() {
-    while (mUndo.size() > config.history.size) mUndo.pop_front();
+    for (auto steps = undoCount(); steps > config.history.size; --steps) {
+        while (mUndo.size() > 1 && mUndo[0].sameStroke(mUndo[1])) mUndo.pop_front();
+        mUndo.pop_front();
+    }
     mSpillPending = false;
     size_t total = 0;
     for (auto const& changes : mUndo) total += changes.residentSize();

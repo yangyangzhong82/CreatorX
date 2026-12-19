@@ -3,6 +3,7 @@
 #include "core/math/Vec3i.h"
 
 #include <cstdint>
+#include <chrono>
 #include <deque>
 #include <memory>
 #include <unordered_map>
@@ -36,6 +37,8 @@ public:
     static ChangeSet deserialize(CompoundTag const& tag);
     std::string label = "edit";
     std::int64_t created = 0;
+    std::int64_t stroke = 0; // 仅历史索引使用，同一笔的各段仍独立落盘。
+    bool sameStroke(ChangeSet const& other) const { return stroke && stroke == other.stroke; }
 
     void record(
         core::Vec3i                  pos,
@@ -112,8 +115,11 @@ bool writeBlock(
 // 每个玩家的撤销 / 重做栈。
 class History {
 public:
-    // 新操作：清空重做栈。
-    void push(ChangeSet changes);
+    // 每位玩家最多有一个在执行的编辑任务，只在笔刷任务实际提交时标记。
+    void beginBrush(std::string const& item, int dimension);
+    void endStroke() { mLastBrush.clear(); }
+    // 新操作清空重做栈，返回是否延续上一笔。
+    bool push(ChangeSet changes);
     // 撤销 / 重做任务结束后把记录放回对应的栈，不清空另一侧。
     void pushUndo(ChangeSet changes);
     void pushRedo(ChangeSet changes);
@@ -121,8 +127,8 @@ public:
     std::vector<ChangeSet> popUndo(size_t count);
     std::vector<ChangeSet> popRedo(size_t count);
 
-    size_t undoCount() const { return mUndo.size(); }
-    size_t redoCount() const { return mRedo.size(); }
+    size_t undoCount() const;
+    size_t redoCount() const;
     void   clear();
     CompoundTag serialize();
     void deserialize(CompoundTag const& tag);
@@ -135,6 +141,9 @@ private:
 
     std::deque<ChangeSet> mUndo;
     std::deque<ChangeSet> mRedo;
+    std::string mLastBrush;
+    std::chrono::steady_clock::time_point mLastBrushTime{};
+    std::int64_t mPendingStroke = 0;
     bool mSpillPending = false;
 };
 

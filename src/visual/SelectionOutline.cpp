@@ -1,6 +1,7 @@
 #include "visual/SelectionOutline.h"
 
 #include "core/region/CuboidSelection.h"
+#include "input/BrushTools.h"
 #include "mod/Global.h"
 #include "net/Enhancements.h"
 
@@ -252,23 +253,63 @@ void clearSelectionOutline(Player const& player, bool preview) {
     outline.sendTo(player);
 }
 
-void showBrushTarget(Player const& player, core::Vec3i position) {
+void showBrushTarget(Player const& player, core::Vec3i position, BrushBinding const& binding, core::Box const& bounds) {
     std::array<float, 3> low{position.x - 0.015f, position.y - 0.015f, position.z - 0.015f};
     auto dimension = player.getDimensionId();
     mce::Color color{90, 210, 255};
     constexpr float edgeLength = 1.03f;
     std::vector<PrimitiveShapeDataPayload> shapes;
-    shapes.reserve(12);
+    shapes.reserve(84);
+    using Point = std::array<float, 3>;
+    auto line = [&](Point const& a, Point const& b) {
+        // 与选区、粘贴预览使用独立的图元 ID，移动时原位更新。
+        auto shape = selectionLine(0x10000000 + shapes.size(), dimension, {a[0], a[1], a[2]}, {b[0], b[1], b[2]}, color);
+        *shape.mTimeLeftTotalSec = 0.45f;
+        shapes.push_back(std::move(shape));
+    };
     for (size_t axis = 0; axis < low.size(); ++axis) {
         for (size_t side = 0; side < 4; ++side) {
             auto point = low;
             if (side & 1) point[(axis + 1) % 3] += edgeLength;
             if (side & 2) point[(axis + 2) % 3] += edgeLength;
-            Vec3 start{point[0], point[1], point[2]};
+            auto start = point;
             point[axis] += edgeLength;
-            auto shape = selectionLine(40 + axis * 4 + side, dimension, start, {point[0], point[1], point[2]}, color);
-            *shape.mTimeLeftTotalSec = 0.35f;
-            shapes.push_back(std::move(shape));
+            line(start, point);
+        }
+    }
+    Point center{position.x + 0.5f, position.y + 0.5f, position.z + 0.5f};
+    float radius = float(binding.shapeRadius());
+    float bottom = float(bounds.min.y), top = bounds.max.y + 1.0f;
+    auto ring = [&](size_t a, size_t b, float y) {
+        constexpr int segments = 24;
+        Point previous{};
+        for (int i = 0; i <= segments; ++i) {
+            auto point = center;
+            point[1] = y;
+            float angle = 2 * std::numbers::pi_v<float> * i / segments;
+            point[a] += radius * std::cos(angle);
+            point[b] += radius * std::sin(angle);
+            point[1] = std::clamp(point[1], bottom, top);
+            if (i) line(previous, point);
+            previous = point;
+        }
+    };
+    if (binding.tool == BrushTool::cyl) {
+        ring(0, 2, bottom);
+        ring(0, 2, top);
+        for (auto axis : {0, 2}) for (float offset : {-radius, radius}) {
+            auto a = center;
+            a[axis] += offset;
+            auto b = a;
+            a[1] = bottom;
+            b[1] = top;
+            line(a, b);
+        }
+    } else if (hasRadius(binding.tool)) {
+        ring(0, 2, center[1]);
+        if (binding.tool == BrushTool::sphere) {
+            ring(0, 1, center[1]);
+            ring(1, 2, center[1]);
         }
     }
     auto packet = MinecraftPackets::createPacket(MinecraftPacketIds::PrimitiveShapesPacket);

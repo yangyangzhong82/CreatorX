@@ -15,5 +15,6 @@ void refreshEnhancementOptions();
 void disableEnhancements();
 void unregisterEnhancementProtocol();
 bool hasEnhancedClient(Player const& player);
-bool syncBrushBinding(Player const& player, std::string_view item, bool handlesLeft);
+enum class BrushTool;
+bool syncBrushBinding(Player const& player, std::string_view item, BrushTool tool);
 }

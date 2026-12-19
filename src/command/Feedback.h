@@ -12,6 +12,7 @@ namespace creatorx {
 // 表单可传入 errors，把错误收集起来显示在重新打开的表单上。
 class Feedback {
 public:
+    Feedback() = default; // 按住笔刷时不重复发送每个采样点的消息。
     Feedback(CommandOutput& output) : mOutput(&output) {}
     explicit Feedback(Player& player, std::string* errors = nullptr);
 

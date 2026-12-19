@@ -722,7 +722,8 @@ bool placeStructure(
 }
 
 bool pasteClipboardAtBrush(
-    Player& player, Feedback const& output, core::Vec3i target, bool skipAir, bool original, std::optional<edit::Mask> mask
+    Player& player, Feedback const& output, core::Vec3i target, bool skipAir, bool original, std::optional<edit::Mask> mask,
+    std::function<void(Player&)> onSubmitted
 ) {
     auto clipboard = getSession(player).clipboard;
     if (!clipboard) {
@@ -734,7 +735,7 @@ bool pasteClipboardAtBrush(
     if (!box) return false;
     auto job = edit::makePaste(player.getUuid(), player.getDimensionId(), clipboard, box->min, skipAir, std::move(mask),
                               false, true);
-    return startJob(player, output, std::move(job), clipboard->volume());
+    return startJob(player, output, std::move(job), clipboard->volume(), std::move(onSubmitted));
 }
 
 bool pasteClipboard(Player& player, Feedback const& output, PasteOptions options) {

@@ -36,7 +36,8 @@ bool placeStructure(
 );
 bool confirmPastePreview(Player& player, Feedback const& output);
 bool pasteClipboardAtBrush(
-    Player& player, Feedback const& output, core::Vec3i target, bool skipAir, bool original, std::optional<edit::Mask> mask
+    Player& player, Feedback const& output, core::Vec3i target, bool skipAir, bool original, std::optional<edit::Mask> mask,
+    std::function<void(Player&)> onSubmitted
 );
 enum class PreviewReference { current, initial };
 bool adjustPastePreview(

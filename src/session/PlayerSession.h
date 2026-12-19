@@ -66,6 +66,7 @@ struct PlayerSession {
     int                                    hudIdleSeconds = defaultHudIdleSeconds;
     std::chrono::steady_clock::time_point  lastHudActivity{};
     std::optional<bool>                    hudVisible;
+    bool                                   brushHudVisible = false;
     std::optional<WandClick>               lastLeftClick;
     std::chrono::steady_clock::time_point  lastMenuOpen{};
     std::shared_ptr<edit::Clipboard const> clipboard;
@@ -79,6 +80,8 @@ struct PlayerSession {
     bool                                          brushBindingsRestored = false;
     std::chrono::steady_clock::time_point         lastBrushLeft{};
     std::chrono::steady_clock::time_point         lastBrushRight{};
+    std::string                                   lastBrushItem;
+    std::optional<core::Vec3i>                    lastBrushTarget;
     std::string                                   syncedBrushItem;
 };
 
