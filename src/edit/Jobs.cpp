@@ -1058,6 +1058,10 @@ public:
                 return exec::JobState::failed;
             }
             try {
+                if (!mWarned && changes.conflicts(*region, index, mUndo)) {
+                    mWarned = true;
+                    tell(level.getPlayer(mRequester), tr("history.conflict", p.x, p.y, p.z));
+                }
                 changes.apply(*region, index, mUndo);
                 if (changes.isBiome(index)) updates.add(changes.dimension(), p);
             }
@@ -1125,6 +1129,7 @@ private:
     ChunkAccess            mChunks;
     std::size_t            mSet = 0, mApplied = 0;
     bool                   mReleaseAfterSet = false;
+    bool                   mWarned = false;
     std::uint64_t          mTotal = 0, mDone = 0;
 };
 

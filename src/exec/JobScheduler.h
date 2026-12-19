@@ -38,6 +38,7 @@ public:
 
     // 在预算内推进；返回 failed 前应把原因写入 mError。
     virtual JobState run(Level& level, Budget const& budget) = 0;
+    JobState runSafely(Level& level, Budget const& budget);
 
     // 任务结束（完成、取消或失败）后调用一次；玩家可能已离线，此时 player 为空。
     virtual void finish(Player* player, JobEnd end) = 0;

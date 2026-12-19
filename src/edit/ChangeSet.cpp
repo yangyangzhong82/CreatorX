@@ -12,13 +12,16 @@
 #include "mc/world/item/SaveContext.h"
 #include "mc/world/level/BlockPos.h"
 #include "mc/world/level/BlockSource.h"
+#include "mc/world/level/ChunkBlockPos.h"
 #include "mc/world/level/ChunkPos.h"
+#include "mc/world/level/biome/Biome.h"
 #include "mc/world/level/block/Block.h"
 #include "mc/world/level/block/BlockChangeContext.h"
 #include "mc/world/level/block/BlockType.h"
 #include "mc/world/level/block/actor/BlockActor.h"
 #include "mc/world/level/block/actor/BlockActorType.h"
 #include "mc/world/level/chunk/ChunkSource.h"
+#include "mc/world/level/chunk/LevelChunk.h"
 #include "mc/world/level/Level.h"
 #include "mc/world/actor/Actor.h"
 #include "mc/legacy/ActorUniqueID.h"
@@ -245,6 +248,31 @@ void ChangeSet::recordBiome(core::Vec3i pos, std::string oldBiome, std::string n
     mBiomes.push_back({pos, std::move(oldBiome), std::move(newBiome)});
 }
 
+bool ChangeSet::conflicts(BlockSource& region, size_t index, bool undo) const {
+    auto p = position(index);
+    BlockPos pos{p.x, p.y, p.z};
+    if (isBiome(index)) {
+        if (p.y < region.getMinHeight() || p.y >= region.getMaxHeight()) return false;
+        auto const& entry = mBiomes[index - mEntries.size() - mActors.size()];
+        auto* chunk = region.getChunk(ChunkPos{pos});
+        if (!chunk) return false;
+        auto const& current = chunk->getBiome(ChunkBlockPos{pos, region.getMinHeight()});
+        return current.mHash->getString() != (undo ? entry.newBiome : entry.oldBiome);
+    }
+    if (index >= mEntries.size()) return false;
+
+    // 撤销前应当仍是上次写入的新值，重做前应当是撤销恢复的旧值。
+    auto const& entry = mEntries[index];
+    if (&region.getBlock(pos) != mPool->blocks[undo ? entry.newBlock : entry.oldBlock]
+        || &region.getExtraBlock(pos) != mPool->blocks[undo ? entry.newExtra : entry.oldExtra]) return true;
+
+    auto entity = undo ? entry.newEntity : entry.oldEntity;
+    auto* actor = region.getBlockEntity(pos);
+    if (entity < 0) return actor != nullptr;
+    CompoundTag current;
+    return !actor || !actor->save(current, SaveContext{}) || !current.equals(*mPool->entities[entity]);
+}
+
 void ChangeSet::apply(BlockSource& region, size_t index, bool undo) {
     if (isBiome(index)) {
         auto const& entry = mBiomes[index-mEntries.size()-mActors.size()];
@@ -329,15 +357,12 @@ bool writeBlock(
         entity=&*relocated;
     }
 
-    if (changes) {
-        std::unique_ptr<CompoundTag> oldEntity;
-        if (oldBlock.getBlockType().mBlockEntityType != BlockActorType::Undefined) {
-            if (auto* actor = region.getBlockEntity(pos)) {
-                oldEntity = std::make_unique<CompoundTag>();
-                if (!actor->save(*oldEntity, SaveContext{})) oldEntity.reset();
-            }
+    std::unique_ptr<CompoundTag> oldEntity;
+    if (changes && oldBlock.getBlockType().mBlockEntityType != BlockActorType::Undefined) {
+        if (auto* actor = region.getBlockEntity(pos)) {
+            oldEntity = std::make_unique<CompoundTag>();
+            if (!actor->save(*oldEntity, SaveContext{})) oldEntity.reset();
         }
-        changes->record(p, oldBlock, oldExtra, std::move(oldEntity), block, extra, entity);
     }
 
     int                flags = updateFlags(region, p, oldBlock, block);
@@ -351,6 +376,17 @@ bool writeBlock(
     }
     // 换方块可能顺带清掉含水层，以写入后的实际状态为准。
     if (&region.getExtraBlock(pos) != &extra) region.setExtraBlock(pos, extra, flags);
+    if (changes) {
+        std::optional<CompoundTag> actualEntity;
+        if (block.getBlockType().mBlockEntityType != BlockActorType::Undefined) {
+            if (auto* actor = region.getBlockEntity(pos)) {
+                actualEntity.emplace();
+                if (!actor->save(*actualEntity, SaveContext{})) actualEntity.reset();
+            }
+        }
+        changes->record(p, oldBlock, oldExtra, std::move(oldEntity), block, extra,
+                       actualEntity ? &*actualEntity : nullptr);
+    }
     return true;
 }
 
@@ -444,13 +480,19 @@ void History::trim() {
     size_t total = 0;
     for (auto const& changes : mUndo) total += changes.residentSize();
     for (auto const& changes : mRedo) total += changes.residentSize();
+    size_t pending = 0;
     for (auto* stack : {&mRedo, &mUndo}) {
         for (auto& changes : *stack) {
-            if (total <= config.history.maxBlocksInMemory) return;
+            // 正在写盘的记录仍驻留内存，只在决定是否继续发起写入时扣除。
+            if (total - pending <= config.history.maxBlocksInMemory) return;
             auto resident = changes.residentSize();
             try {
-                if (!changes.trySpill()) mSpillPending = true;
-                total -= resident;
+                if (changes.trySpill()) {
+                    total -= resident;
+                } else {
+                    pending += resident;
+                    mSpillPending = true;
+                }
             } catch (std::exception const&) {
                 // 写入线程已记录错误；下次保存索引时重试。
             }

@@ -36,6 +36,10 @@ void rememberRecent(std::deque<std::string>& list, std::string_view text) {
 
 PlayerSession& getSession(Player const& player) {
     auto& session = getSession(player.getUuid());
+    if (!session.clipboardNotice.empty()) {
+        player.sendMessage(session.clipboardNotice);
+        session.clipboardNotice.clear();
+    }
     if (!session.brushBindingsRestored) {
         session.brushBindingsRestored = true;
         if(!session.globalMaskText.empty()) {
@@ -123,8 +127,15 @@ PlayerSession& getSession(mce::UUID const& uuid) {
         if(std::filesystem::exists(clipboardPath)) {
             try {
                 auto tag=storage::readNbt(clipboardPath);
-                if(bool(tag["present"])) it->second.clipboard=schematic::deserialize(tag["clipboard"].get<CompoundTag>());
-            } catch(std::exception const& error) {logger.error(tr("storage.failed",error.what()));}
+                if (bool(tag["present"])) {
+                    size_t skipped = 0;
+                    it->second.clipboard = schematic::deserialize(tag["clipboard"].get<CompoundTag>(), skipped);
+                    if (skipped) it->second.clipboardNotice = tr("schematic.unknown_blocks", skipped);
+                }
+            } catch (std::exception const& error) {
+                logger.error(tr("storage.failed", error.what()));
+                it->second.clipboardNotice = tr("clipboard.restore_failed", error.what());
+            }
         }
     }
     return it->second;

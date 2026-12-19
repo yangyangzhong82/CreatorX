@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <exception>
 #include <vector>
 
 namespace creatorx::exec {
@@ -51,6 +52,29 @@ void showProgress(Running const& running) {
     packet.sendTo(*player);
 }
 
+std::string jobException() {
+    try {
+        throw;
+    } catch (std::exception const& error) {
+        return tr("advanced.failed", error.what());
+    } catch (...) {
+        return std::string(tr("job.unknown_error"));
+    }
+}
+
+std::unique_ptr<Job> finishJob(Running& running, JobEnd end) {
+    auto* player = playerOf(running.requester);
+    try {
+        running.job->finish(player, end);
+        if (end == JobEnd::completed) return running.job->next();
+    } catch (...) {
+        auto message = jobException();
+        logger.error(message);
+        if (player) player->sendMessage(message);
+    }
+    return nullptr;
+}
+
 void tick(Level& level) {
     if (jobs.empty()) return;
     auto const share = jobs.size();
@@ -59,16 +83,15 @@ void tick(Level& level) {
         std::max<std::int64_t>(std::int64_t(config.performance.tickBudgetMs * 1000.0 / double(share)), 100)
     );
     for (size_t i = 0; i < jobs.size();) {
-        auto state = jobs[i].job->run(level, Budget{units, std::chrono::steady_clock::now() + time});
+        auto state = jobs[i].job->runSafely(level, Budget{units, std::chrono::steady_clock::now() + time});
         if (state == JobState::running) {
             ++i;
             continue;
         }
         auto finished = std::move(jobs[i]);
         jobs.erase(jobs.begin() + std::ptrdiff_t(i));
-        finished.job->finish(playerOf(finished.requester), state == JobState::done ? JobEnd::completed : JobEnd::failed);
-        if (state != JobState::done) continue;
-        if (auto next = finished.job->next()) {
+        auto end = state == JobState::done ? JobEnd::completed : JobEnd::failed;
+        if (auto next = finishJob(finished, end)) {
             jobs.insert(jobs.begin() + std::ptrdiff_t(i), Running{finished.owner, finished.requester, std::move(next), finished.started});
             ++i;
         }
@@ -80,6 +103,16 @@ void tick(Level& level) {
 }
 
 } // namespace
+
+JobState Job::runSafely(Level& level, Budget const& budget) {
+    try {
+        return run(level, budget);
+    } catch (...) {
+        mError = jobException();
+        logger.error(mError);
+        return JobState::failed;
+    }
+}
 
 BlockSource* regionOf(Level& level, int dimension) {
     auto target = level.getDimension(DimensionType(dimension)).lock();
@@ -121,7 +154,7 @@ static bool cancelJob(std::vector<Running>::iterator it) {
     if (it == jobs.end()) return false;
     auto cancelled = std::move(*it);
     jobs.erase(it);
-    cancelled.job->finish(playerOf(cancelled.requester), JobEnd::cancelled);
+    finishJob(cancelled, JobEnd::cancelled);
     return true;
 }
 

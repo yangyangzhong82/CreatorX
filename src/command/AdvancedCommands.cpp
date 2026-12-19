@@ -12,6 +12,7 @@
 #include "ll/api/command/CommandRegistrar.h"
 #include "ll/api/event/EventBus.h"
 #include "ll/api/event/command/ServerCommandRegisterEvent.h"
+#include "ll/api/form/ModalForm.h"
 #include "ll/api/service/Bedrock.h"
 #include "ll/api/thread/ThreadPoolExecutor.h"
 #include "mc/server/commands/CommandOrigin.h"
@@ -104,13 +105,19 @@ public:
         try {
             if (mWrite.valid()) {
                 if (mWrite.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return exec::JobState::running;
-                mWrite.get();
+                try {
+                    mWrite.get();
+                } catch (std::system_error const& error) {
+                    if (error.code() != std::errc::file_exists) throw;
+                    mError = tr("schematic.file_created");
+                    return exec::JobState::failed;
+                }
                 return exec::JobState::done;
             }
             if (mRead.valid()) {
                 if (mRead.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return exec::JobState::running;
                 auto data = mRead.get();
-                if (auto tag = std::get_if<CompoundTag>(&data)) mClipboard = schematic::deserialize(*tag);
+                if (auto tag = std::get_if<CompoundTag>(&data)) mClipboard = schematic::deserialize(*tag, mSkipped);
                 else mImport.emplace(std::get<schematic::JavaStructure>(std::move(data)));
             }
             if (mImport) {
@@ -140,6 +147,7 @@ public:
             player->sendMessage(tr(mWrite.valid() ? "schematic.save_continues" : "inspect.cancelled"));
             return;
         }
+        if (mSkipped) player->sendMessage(tr("schematic.unknown_blocks", mSkipped));
         auto warnings = mImport ? &mImport->warnings() : mWriteWarnings.get();
         if (warnings && (warnings->blocks || warnings->blockEntities || warnings->actors)) {
             player->sendMessage(tr("schematic.java_warnings", warnings->blocks, warnings->blockEntities, warnings->actors));
@@ -163,24 +171,20 @@ private:
     std::shared_future<void> mWrite;
     std::shared_ptr<schematic::JavaWarnings> mWriteWarnings;
     std::optional<schematic::JavaImport> mImport;
+    size_t mSkipped = 0;
     std::shared_ptr<edit::Clipboard const> mClipboard;
 };
 
 std::unique_ptr<exec::Job> saveSchematic(
     mce::UUID owner, std::filesystem::path const& path, FileFormat format,
-    std::shared_ptr<edit::Clipboard const> clipboard
+    std::shared_ptr<edit::Clipboard const> clipboard, bool overwrite
 ) {
-    if (javaFormat(format)) {
-        auto warnings = std::make_shared<schematic::JavaWarnings>();
-        auto write = storage::queueBytes(path, [clipboard = std::move(clipboard), format, warnings] {
-            return schematic::writeJavaStructure(*clipboard, format == FileFormat::litematic, *warnings);
-        });
-        return std::make_unique<SchematicJob>(owner, std::move(write), std::move(warnings));
-    }
-    auto write = storage::queueNbt(path, [clipboard = std::move(clipboard), format] {
-        return schematic::serialize(*clipboard, format == FileFormat::mcstructure);
-    });
-    return std::make_unique<SchematicJob>(owner, std::move(write), nullptr);
+    auto warnings = javaFormat(format) ? std::make_shared<schematic::JavaWarnings>() : nullptr;
+    auto write = storage::queueBytes(path, [clipboard = std::move(clipboard), format, warnings] {
+        if (warnings) return schematic::writeJavaStructure(*clipboard, format == FileFormat::litematic, *warnings);
+        return schematic::serialize(*clipboard, format == FileFormat::mcstructure).toBinaryNbt();
+    }, {}, overwrite);
+    return std::make_unique<SchematicJob>(owner, std::move(write), std::move(warnings));
 }
 
 std::future<SchematicSource> readSchematic(std::filesystem::path const& path, FileFormat format) {
@@ -202,9 +206,9 @@ std::future<SchematicSource> readSchematic(std::filesystem::path const& path, Fi
 
 bool runSchematic(
     Player& player, Feedback const& output, std::string_view action, std::string name, std::string extension,
-    bool skipAir = false, bool entities = false
+    bool skipAir, bool entities, bool confirmed
 ) {
-    auto path = schematic::path(std::move(name), std::move(extension));
+    auto path = schematic::path(name, extension);
     auto format = schematic::fileFormat(path);
     auto owner = player.getUuid();
     auto dimension = int(player.getDimensionId());
@@ -214,17 +218,50 @@ bool runSchematic(
         return false;
     }
 
+    bool deleting = action == "delete";
+    bool writing = action == "save" || action == "export";
+    std::shared_ptr<edit::Clipboard const> clipboard;
+    core::CuboidSelection* selection = nullptr;
+    if (action == "save") {
+        clipboard = getSession(player).clipboard;
+        if (!clipboard) throw std::runtime_error(std::string(tr("clipboard.empty")));
+    } else if (action == "export") {
+        selection = completeSelection(player, output);
+        if (!selection) return false;
+    }
+    if (!confirmed && (deleting || writing)) {
+        bool exists = storage::pendingWrite(path).valid() || std::filesystem::exists(path);
+        if (deleting && !exists) throw std::runtime_error(std::string(tr("schematic.missing")));
+        if (exists) {
+            auto filename = path.filename().u8string();
+            ll::form::ModalForm form(
+                std::string(tr(deleting ? "menu.schem_delete" : "schematic.overwrite")),
+                tr(deleting ? "menu.schem_delete_confirm" : "schematic.overwrite_confirm",
+                   std::string(filename.begin(), filename.end())),
+                std::string(tr("menu.confirm_yes")), std::string(tr("menu.confirm_no"))
+            );
+            bool sent = form.sendTo(player, [
+                action = std::string(action), name = std::move(name), extension = std::move(extension), skipAir, entities
+            ](Player& target, ll::form::ModalFormResult result, ll::form::FormCancelReason) {
+                if (result != ll::form::ModalFormSelectedButton::Upper) return;
+                if (target.getCommandPermissionLevel() < CommandPermissionLevel::GameDirectors) {
+                    target.sendMessage(tr("command.no_permission"));
+                    return;
+                }
+                executeSchematic(target, Feedback(target), action, name, extension, skipAir, entities, true);
+            });
+            if (!sent) output.error(tr("schematic.confirm_failed"));
+            return sent;
+        }
+    }
+
     std::unique_ptr<exec::Job> job;
     if (action == "save") {
-        auto clipboard = getSession(player).clipboard;
-        if (!clipboard) throw std::runtime_error(std::string(tr("clipboard.empty")));
-        job = saveSchematic(owner, path, format, std::move(clipboard));
+        job = saveSchematic(owner, path, format, std::move(clipboard), confirmed);
     } else if (action == "export") {
-        auto* selection = completeSelection(player, output);
-        if (!selection) return false;
         job = edit::makeCopy(owner, dimension, *selection->box(), {}, {}, {}, entities,
-            [owner, path, format](std::shared_ptr<edit::Clipboard const> clipboard) {
-                return saveSchematic(owner, path, format, std::move(clipboard));
+            [owner, path, format, confirmed](std::shared_ptr<edit::Clipboard const> clipboard) {
+                return saveSchematic(owner, path, format, std::move(clipboard), confirmed);
             }
         );
     } else if (action == "load" || action == "place") {
@@ -265,7 +302,7 @@ void runSchematicFile(Player& player, Feedback const& output, std::string_view a
         else throw std::runtime_error(std::string(tr("schematic.usage")));
     }
     if (format.empty()) format = action == "export" || action == "place" ? "mcstructure" : "cxs";
-    runSchematic(player, output, action, std::string(file), std::move(format), skipAir, entities);
+    executeSchematic(player, output, action, std::string(file), std::move(format), skipAir, entities);
 }
 
 void execute(Player& player, Feedback const& output, std::string_view name, std::string_view raw) {
@@ -556,10 +593,10 @@ void registerCommands(CommandRegistry& registry) {
 } // namespace
 bool executeSchematic(
     Player& player, Feedback const& output, std::string_view action, std::string name, std::string format,
-    bool skipAir, bool entities
+    bool skipAir, bool entities, bool confirmed
 ) {
     try {
-        return runSchematic(player, output, action, std::move(name), std::move(format), skipAir, entities);
+        return runSchematic(player, output, action, std::move(name), std::move(format), skipAir, entities, confirmed);
     } catch (std::exception const& error) {
         output.error(tr("advanced.failed", error.what()));
         return false;

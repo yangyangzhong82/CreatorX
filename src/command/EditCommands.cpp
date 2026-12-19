@@ -28,6 +28,7 @@
 #include "mc/world/level/Level.h"
 
 #include <array>
+#include <charconv>
 #include <functional>
 #include <limits>
 
@@ -55,9 +56,8 @@ struct FlagsParams {
     ll::command::Optional<CommandRawText> flags;
 };
 
-struct TimesParams {
-    ll::command::Optional<int> times;
-    ll::command::Optional<CommandRawText> player;
+struct HistoryParams {
+    ll::command::Optional<CommandRawText> timesOrPlayer;
 };
 
 struct RotateParams {
@@ -164,6 +164,42 @@ bool startJob(
     );
     output.success(tr("job.confirm_sent", changes));
     return true;
+}
+
+void runHistoryCommand(Player& player, Feedback const& output, bool undo, std::string_view text) {
+    auto tokens = edit::splitTokens(text);
+    if (tokens.empty()) {
+        runHistory(player, output, undo, 1);
+        return;
+    }
+    int times = 1;
+    auto first = tokens.front();
+    auto [end, error] = std::from_chars(first.data(), first.data() + first.size(), times);
+    // 只有完整的整数才是步数，玩家名和 UUID 也可能以数字开头。
+    if (end == first.data() + first.size()) {
+        if (error != std::errc{}) {
+            output.error(tr("history.bad_times"));
+            return;
+        }
+        tokens.erase(tokens.begin());
+    } else {
+        times = 1;
+    }
+    std::string_view target;
+    bool suppliedEmptyTarget = false;
+    if (!tokens.empty()) {
+        auto begin = tokens.front().data();
+        target = std::string_view(begin, tokens.back().data() + tokens.back().size() - begin);
+        if (target.size() >= 2 && target.front() == '"' && target.back() == '"') {
+            target = target.substr(1, target.size() - 2);
+            suppliedEmptyTarget = target.empty();
+        }
+    }
+    if (suppliedEmptyTarget) {
+        output.error(tr("history.player_missing"));
+        return;
+    }
+    runHistory(player, output, undo, times, target);
 }
 
 bool isHandPattern(std::string_view text) { return text == "hand" || text == "offhand"; }
@@ -342,11 +378,12 @@ void registerEditCommand(ll::command::CommandHandle& handle, std::string_view na
                 if (options) pasteClipboard(*player, output, *options);
             });
     } else if (name == "undo" || name == "redo") {
-        subOverload<TimesParams>(handle, name, subcommand)
-            .optional("times").optional("player")
-            .execute([undo = name == "undo"](Origin origin, Output output, TimesParams const& args) {
+        subOverload<HistoryParams>(handle, name, subcommand)
+            .optional("timesOrPlayer")
+            .execute([undo = name == "undo"](Origin origin, Output output, HistoryParams const& args) {
                 if (auto* player = getCommandPlayer(origin, output)) {
-                    runHistory(*player, output, undo, args.times.value_or(1),args.player ? std::string_view(args.player->mText) : std::string_view{});
+                    auto text = args.timesOrPlayer ? std::string_view(args.timesOrPlayer->mText) : std::string_view{};
+                    runHistoryCommand(*player, output, undo, text);
                 }
             });
     } else if (name == "rotate") {

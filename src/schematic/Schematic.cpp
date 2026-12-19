@@ -85,13 +85,16 @@ CompoundTag serialize(edit::Clipboard const& clipboard, bool nativeEntities) {
     return root;
 }
 
-std::shared_ptr<edit::Clipboard const> deserialize(CompoundTag const& root) {
+std::shared_ptr<edit::Clipboard const> deserialize(CompoundTag const& root, size_t& skipped) {
+    skipped = 0;
     if (int(root["format_version"]) != 1) throw std::runtime_error("unsupported structure version");
     auto result = std::make_shared<edit::Clipboard>();
     result->size = storage::vector(root["size"]);
     auto size = result->size;
-    if (size.x <= 0 || size.y <= 0 || size.z <= 0 || !core::CuboidSize{std::uint64_t(size.x), std::uint64_t(size.y), std::uint64_t(size.z)}.fits(config.limits.maxSelectionVolume)) {
-        throw std::runtime_error("structure size exceeds selection limit");
+    if (size.x <= 0 || size.y <= 0 || size.z <= 0) throw std::runtime_error("invalid structure size");
+    core::CuboidSize dimensions{std::uint64_t(size.x), std::uint64_t(size.y), std::uint64_t(size.z)};
+    if (!dimensions.fits(config.limits.maxSelectionVolume)) {
+        throw std::runtime_error(tr("schematic.size_limit", size.x, size.y, size.z, config.limits.maxSelectionVolume));
     }
     result->origin = root.contains("structure_world_origin") ? storage::vector(root["structure_world_origin"]) : core::Vec3i{};
     result->offset = root.contains("creatorx_offset") ? storage::vector(root["creatorx_offset"]) : core::Vec3i{};
@@ -124,7 +127,6 @@ std::shared_ptr<edit::Clipboard const> deserialize(CompoundTag const& root) {
     std::vector<Block const*> palette;
     for (auto const& tag : data["block_palette"].get<ListTag>()) {
         auto block = Block::tryGetFromRegistry(tag.get<CompoundTag>());
-        if (!block) throw std::runtime_error("unknown block in structure");
         palette.push_back(block.as_ptr());
     }
     auto const& indices = structure["block_indices"].get<ListTag>();
@@ -140,7 +142,16 @@ std::shared_ptr<edit::Clipboard const> deserialize(CompoundTag const& root) {
     size_t index = 0;
     for (int x = 0; x < size.x; ++x) for (int y = 0; y < size.y; ++y) for (int z = 0; z < size.z; ++z, ++index) {
         auto target = result->index({x, y, z});
-        result->store(target, {blockAt(int(base[index])), blockAt(int(extra[index]))});
+        int baseIndex = int(base[index]);
+        int extraIndex = int(extra[index]);
+        auto* block = blockAt(baseIndex);
+        auto* layer = blockAt(extraIndex);
+        // -1 是结构中的空层。任一层无法解析时跳过整格及其方块实体。
+        if ((baseIndex != -1 && !block) || (extraIndex != -1 && !layer)) {
+            ++skipped;
+            continue;
+        }
+        result->store(target, {block, layer});
         auto key = std::to_string(index);
         if (data.contains("block_position_data") && data["block_position_data"].contains(key)) {
             auto const& position = data["block_position_data"][key];
@@ -158,8 +169,7 @@ std::filesystem::path path(std::string name, std::string format) {
     }
     if (!fromExtension(u8"." + std::u8string(format.begin(), format.end()))) throw std::runtime_error("unsupported schematic format");
     auto p = std::filesystem::path(std::u8string(name.begin(),name.end()));
-    if (!p.has_extension()) p += "." + format;
-    fileFormat(p);
+    if (!fromExtension(p.extension().u8string())) p += "." + format;
     return storage::dataDir() / "schematics" / p;
 }
 

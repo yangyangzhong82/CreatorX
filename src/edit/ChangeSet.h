@@ -49,6 +49,7 @@ public:
     void recordActor(core::Vec3i pos, std::int64_t id, CompoundTag tag, bool added);
     void recordBiome(core::Vec3i pos, std::string oldBiome, std::string newBiome);
     bool isBiome(size_t index) const { return index >= mEntries.size()+mActors.size(); }
+    bool conflicts(BlockSource& region, size_t index, bool undo) const;
 
     // 把第 index 条改动写回世界：undo 为 true 时写旧值，否则写新值。
     void apply(BlockSource& region, size_t index, bool undo);

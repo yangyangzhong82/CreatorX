@@ -110,7 +110,8 @@ void openSchematicFile(Player& player, std::string name, std::string filter, siz
             text("menu.confirm_yes"), text("menu.confirm_no")
         );
         confirm.sendTo(target, [name, filter, page](Player& p, ll::form::ModalFormResult result, ll::form::FormCancelReason) {
-            if (result == ll::form::ModalFormSelectedButton::Upper && executeSchematic(p, Feedback(p), "delete", name)) {
+            if (result == ll::form::ModalFormSelectedButton::Upper
+                && executeSchematic(p, Feedback(p), "delete", name, "cxs", false, false, /*confirmed=*/true)) {
                 openSchematicBrowser(p, filter, page);
             } else {
                 openSchematicFile(p, name, filter, page);

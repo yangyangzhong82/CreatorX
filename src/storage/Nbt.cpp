@@ -7,14 +7,22 @@
 #include <condition_variable>
 #include <deque>
 #include <map>
+#include <system_error>
 #include "mod/Global.h"
 
 namespace creatorx::storage {
 namespace {
-void writeBytes(std::filesystem::path const& path, std::string_view bytes);
+void writeBytes(std::filesystem::path const& path, std::string_view bytes, bool replaceExisting);
 
 struct Writer {
-    struct Task {std::filesystem::path path; std::function<std::string()> source; std::promise<void> result; std::vector<std::shared_future<void>> dependencies; std::string errorTemplate;};
+    struct Task {
+        std::filesystem::path path;
+        std::function<std::string()> source;
+        std::promise<void> result;
+        std::vector<std::shared_future<void>> dependencies;
+        std::string errorTemplate;
+        bool replaceExisting;
+    };
     struct Pending {
         size_t count = 0;
         std::shared_future<void> latest;
@@ -39,10 +47,19 @@ struct Writer {
             lock.unlock();
             try {
                 for(auto const& dependency:task.dependencies) dependency.get();
-                writeBytes(task.path, task.source());
+                writeBytes(task.path, task.source(), task.replaceExisting);
                 task.result.set_value();
             }
-            catch(std::exception const& error) {task.result.set_exception(std::current_exception());logger.error(fmt::format(fmt::runtime(task.errorTemplate),error.what()));}
+            catch (std::system_error const& error) {
+                task.result.set_exception(std::current_exception());
+                if (task.replaceExisting || error.code() != std::make_error_code(std::errc::file_exists)) {
+                    logger.error(fmt::format(fmt::runtime(task.errorTemplate), error.what()));
+                }
+            }
+            catch(std::exception const& error) {
+                task.result.set_exception(std::current_exception());
+                logger.error(fmt::format(fmt::runtime(task.errorTemplate),error.what()));
+            }
             lock.lock();
             auto entry = pending.find(task.path);
             if (--entry->second.count == 0) pending.erase(entry);
@@ -60,10 +77,14 @@ std::shared_future<void> queueNbt(std::filesystem::path path, NbtSource source, 
     }, std::move(dependencies));
 }
 std::shared_future<void> queueBytes(
-    std::filesystem::path path, std::function<std::string()> source, std::vector<std::shared_future<void>> dependencies
+    std::filesystem::path path, std::function<std::string()> source,
+    std::vector<std::shared_future<void>> dependencies, bool replaceExisting
 ) {
     startStorage();
-    Writer::Task task{path.lexically_normal().make_preferred(),std::move(source),{},std::move(dependencies),std::string(tr("storage.failed"))};
+    Writer::Task task{
+        path.lexically_normal().make_preferred(), std::move(source), {}, std::move(dependencies),
+        std::string(tr("storage.failed")), replaceExisting
+    };
     auto result=task.result.get_future().share();
     {
         std::lock_guard lock(writer->mutex);
@@ -96,10 +117,10 @@ CompoundTag readNbt(std::filesystem::path const& path) {
     return std::move(*tag);
 }
 void writeNbt(std::filesystem::path const& path, CompoundTag const& tag) {
-    writeBytes(path, tag.toBinaryNbt());
+    writeBytes(path, tag.toBinaryNbt(), true);
 }
 namespace {
-void writeBytes(std::filesystem::path const& path, std::string_view bytes) {
+void writeBytes(std::filesystem::path const& path, std::string_view bytes, bool replaceExisting) {
     std::filesystem::create_directories(path.parent_path());
     auto temporary = path;
     temporary += ".tmp";
@@ -107,7 +128,13 @@ void writeBytes(std::filesystem::path const& path, std::string_view bytes) {
     file.exceptions(std::ios::failbit | std::ios::badbit);
     file.write(bytes.data(), bytes.size());
     file.close();
-    if (!MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    auto flags = MOVEFILE_WRITE_THROUGH | (replaceExisting ? MOVEFILE_REPLACE_EXISTING : 0);
+    if (!MoveFileExW(temporary.c_str(), path.c_str(), flags)) {
+        auto error = GetLastError();
+        DeleteFileW(temporary.c_str());
+        if (!replaceExisting && (error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS)) {
+            throw std::system_error(std::make_error_code(std::errc::file_exists));
+        }
         throw std::runtime_error("cannot replace " + path.string());
     }
 }

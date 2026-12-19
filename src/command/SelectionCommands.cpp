@@ -574,6 +574,11 @@ bool giveWand(Player& player, Feedback const& output) {
         output.error(tr("wand.inventory_full"));
         return false;
     }
+    auto& enabled = getSession(player).wandEnabled;
+    if (!enabled) {
+        enabled = true;
+        saveSession(player.getUuid());
+    }
     player.sendInventory(false);
     output.success(tr(config.wand.sneakOpensMenu ? "wand.given_menu" : "wand.given"));
     return true;

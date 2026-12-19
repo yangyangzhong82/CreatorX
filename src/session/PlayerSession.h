@@ -43,6 +43,7 @@ struct PlayerSession {
     std::optional<WandClick>               lastLeftClick;
     std::chrono::steady_clock::time_point  lastMenuOpen{};
     std::shared_ptr<edit::Clipboard const> clipboard;
+    std::string                            clipboardNotice;
     edit::History                          history;
     std::optional<edit::Mask>               globalMask;
     std::string                             globalMaskText;
