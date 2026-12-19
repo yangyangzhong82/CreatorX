@@ -61,6 +61,88 @@ storage::Nbt saveMenu(MenuPreferences const& menu) {
     });
 }
 
+void cleanStoredSessions() {
+    namespace fs = std::filesystem;
+#ifdef LL_PLAT_S
+    constexpr int defaultRetentionDays = 30;
+#else
+    constexpr int defaultRetentionDays = 0;
+#endif
+    constexpr std::string_view clipboardSuffix = ".clipboard.nbt";
+    auto days = config.history.offlineRetentionDays;
+    auto retention = std::chrono::days(days < 0 ? defaultRetentionDays : days);
+    auto now = fs::file_time_type::clock::now();
+    auto expired = [&](fs::path const& path) {
+        return std::chrono::duration_cast<std::chrono::days>(now - fs::last_write_time(path)) >= retention;
+    };
+
+    try {
+        std::unordered_set<std::string> online;
+        if (retention.count() > 0) {
+            if (auto level = ll::service::getLevel()) {
+                level->forEachPlayer(std::function<bool(Player&)>([&](Player& player) {
+                    online.insert(player.getUuid().asString());
+                    return true;
+                }));
+            }
+        }
+
+        std::unordered_set<std::string> retained;
+        bool allReferencesRead = true;
+        auto players = storage::dataDir() / "players";
+        if (fs::exists(players)) {
+            for (auto const& file : fs::recursive_directory_iterator(players)) {
+                auto const& path = file.path();
+                if (path.extension() != ".nbt" || !file.is_regular_file()) continue;
+                auto name = path.filename().string();
+                bool isClipboard = name.ends_with(clipboardSuffix);
+                auto uuid = isClipboard ? name.substr(0, name.size() - clipboardSuffix.size()) : path.stem().string();
+                bool canExpire = retention.count() > 0 && !online.contains(uuid);
+                try {
+                    if (isClipboard) {
+                        // 首次保存剪贴板可能早于会话索引，给孤立文件同样的保留期。
+                        if (canExpire && !fs::exists(path.parent_path() / (uuid + ".nbt")) && expired(path)) {
+                            fs::remove(path);
+                        }
+                        continue;
+                    }
+
+                    auto tag = storage::readNbt(path);
+                    if (canExpire && expired(path)) {
+                        auto clipboard = path.parent_path() / (uuid + std::string(clipboardSuffix));
+                        if (!fs::exists(clipboard) || expired(clipboard)) {
+                            fs::remove(clipboard);
+                            if (tag.erase("history")) storage::writeNbt(path, tag);
+                            continue;
+                        }
+                    }
+                    if (!tag.contains("history")) continue;
+                    for (std::string_view key : {"undo", "redo"}) {
+                        for (auto const& entry : tag["history"][key].get<ListTag>()) {
+                            retained.emplace(std::string_view(entry["file"]));
+                        }
+                    }
+                } catch (std::exception const& error) {
+                    if (!isClipboard) allReferencesRead = false;
+                    logger.warn(tr("storage.failed", error.what()));
+                }
+            }
+        }
+
+        auto cache = storage::dataDir() / "history-cache";
+        if (allReferencesRead && fs::exists(cache)) {
+            for (auto const& file : fs::directory_iterator(cache)) {
+                auto const& path = file.path();
+                if (path.extension() == ".nbt" && file.is_regular_file() && !retained.contains(path.filename().string())) {
+                    fs::remove(path);
+                }
+            }
+        }
+    } catch (std::exception const& error) {
+        logger.warn(tr("storage.failed", error.what()));
+    }
+}
+
 } // namespace
 
 void rememberRecent(std::deque<std::string>& list, std::string_view text) {
@@ -124,7 +206,7 @@ PlayerSession& getSession(mce::UUID const& uuid) {
         if (std::filesystem::exists(path)) {
             try {
                 auto tag = storage::readNbt(path);
-                it->second.history.deserialize(tag["history"].get<CompoundTag>());
+                if (tag.contains("history")) it->second.history.deserialize(tag["history"].get<CompoundTag>());
                 it->second.wandEnabled = bool(tag["wand"]);
                 if(tag.contains("global_mask",Tag::String)) it->second.globalMaskText=std::string(tag["global_mask"]);
                 if (tag.contains("remote_wand", Tag::Byte)) it->second.remoteWand = bool(tag["remote_wand"]);
@@ -249,27 +331,11 @@ void closeSession(mce::UUID const& uuid) {
 }
 
 void enableSessions() {
+    cleanStoredSessions();
     storage::startStorage();
     spillListener = ll::event::EventBus::getInstance().emplaceListener<ll::event::ServerLevelTickEvent>([](auto&) {
         for (auto& [uuid, session] : sessions) session.history.pollSpills();
     });
-    // 清理已不再被任何玩家历史引用的缓存，保留离线玩家的有效记录。
-    try {
-        std::unordered_set<std::string> retained;
-        auto players=storage::dataDir()/"players";
-        if(std::filesystem::exists(players)) for(auto const& file:std::filesystem::recursive_directory_iterator(players)) {
-            if(!file.is_regular_file() || file.path().extension()!=".nbt" || file.path().filename().string().ends_with(".clipboard.nbt")) continue;
-            auto tag=storage::readNbt(file.path());
-            if(!tag.contains("history")) continue;
-            for(std::string_view key:{"undo","redo"}) for(auto const& entry:tag["history"][key].get<ListTag>()) {
-                retained.emplace(std::string_view(entry["file"]));
-            }
-        }
-        auto cache=storage::dataDir()/"history-cache";
-        if(std::filesystem::exists(cache)) for(auto const& file:std::filesystem::directory_iterator(cache)) {
-            if(file.is_regular_file() && file.path().extension()==".nbt" && !retained.contains(file.path().filename().string())) std::filesystem::remove(file.path());
-        }
-    } catch(std::exception const& error) {logger.warn(tr("storage.failed",error.what()));}
     disconnectListener =
         ll::event::EventBus::getInstance().emplaceListener<ll::event::PlayerDisconnectEvent>([](auto& event) {
             auto uuid = event.self().getUuid();

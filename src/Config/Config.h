@@ -34,8 +34,9 @@ struct PerformanceConfig {
 };
 
 struct HistoryConfig {
-    std::size_t size              = 30;
-    std::size_t maxBlocksInMemory = 5000000;
+    std::size_t size                 = 30;
+    std::size_t maxBlocksInMemory    = 5000000;
+    int         offlineRetentionDays = -1;
 };
 
 struct SelectionConfig {
